@@ -33,15 +33,25 @@ class Invalid(ValueError):
     pass
 
 
-def parse(data, hs, end, country=""):
+class ServiceError(Invalid):
+    """Errors affecting the endpoint, rather than just the requested HS group."""
+
+
+def parse(data, hs, end, country="", *, stats=None):
+    """Return monthly HS6 totals from exact HS6 rows or disjoint HSK10 rows."""
+    if not re.fullmatch(r"[0-9]{6}", hs):
+        raise Invalid("요청 HS6 형식 확인")
     root = ET.fromstring(data)
     result = (root.findtext(".//{*}resultCode") or "").strip()
     if result not in {"0", "00", "0000"}:
         code = result or (root.findtext(".//{*}returnReasonCode") or "").strip()
-        raise Invalid(
+        raise ServiceError(
             "API " + code if re.fullmatch("[0-9]{1,4}", code) else "API 응답 오류"
         )
     output = {}
+    seen = set()
+    widths = {}
+    allowed = set(months(end))
     for row in root.findall(".//{*}item"):
 
         def field(name, row=row):
@@ -51,31 +61,46 @@ def parse(data, hs, end, country=""):
         if "합계" in raw or "총계" in raw or raw.upper() in {"TOTAL", "SUM"}:
             continue
         date = re.sub(r"[-./\s]", "", raw)
-        if date not in months(end):
+        if date not in allowed:
             raise Invalid("기간 형식 확인")
-        # Itemtrade uses hsCode, nitemtrade uses hsCd. Never coerce
-        # to int or accept arbitrary prefixes and subtotals.
+        # Both endpoints can expand one HS6 into several HSK10 rows per month.
         codes = {
             re.sub(r"[.\s-]", "", field(k)) for k in ("hsCode", "hsCd") if field(k)
         }
         if not codes:
             raise Invalid("HS 코드 필드 누락")
-        if codes != {hs}:
-            raise Invalid("요청 품목과 응답 HS 코드 불일치")
-        if country and field("statCd") and field("statCd").upper() != country:
+        if len(codes) != 1:
+            raise Invalid("응답 HS 코드 필드 충돌")
+        code = codes.pop()
+        if not re.fullmatch(r"[0-9]{6}(?:[0-9]{4})?", code):
+            raise Invalid("응답 HS 코드 형식 확인")
+        if code[:6] != hs:
+            raise Invalid(f"요청 품목과 응답 HS 코드 불일치 · {date} 응답 {code}")
+        if field("statCd").upper() != country:
             raise Invalid("국가 확인")
-        if date in output:
-            raise Invalid("월 중복")
-        vals = [field(k).replace(",", "") for k in ("expDlr", "expWgt")]
-        if not all(re.fullmatch(r"[0-9]+(?:\.0+)?", v) for v in vals):
+        if (date, code) in seen:
+            raise Invalid(f"월·품목 중복 · {date} {code}")
+        if widths.setdefault(date, len(code)) != len(code):
+            raise Invalid(f"월별 HS6·HS10 혼재 · {date}")
+        seen.add((date, code))
+        vals = [field(k) for k in ("expDlr", "expWgt")]
+        if not all(
+            re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.0+)?", v)
+            for v in vals
+        ):
             raise Invalid("금액 또는 중량 결측")
-        output[date] = [int(v.split(".")[0]) for v in vals]
+        total = output.setdefault(date, [0, 0])
+        for i, v in enumerate(vals):
+            total[i] += int(v.replace(",", "").split(".")[0])
     if not output:
         raise Invalid("자료 없음")
+    if stats is not None:
+        stats["detail_rows"] += sum(len(code) == 10 for _, code in seen)
+        stats["direct_rows"] += sum(len(code) == 6 for _, code in seen)
     return output
 
 
-def query(key, hs, end, country):
+def query(key, hs, end, country, *, stats=None):
     params = {
         "serviceKey": unquote(key),
         "strtYymm": shift(end, -5),
@@ -87,7 +112,7 @@ def query(key, hs, end, country):
         route = "nitemtrade/getNitemtradeList"
         params["cntyCd"] = country
     url = "https://apis.data.go.kr/1220000/" + route + "?" + urlencode(params)
-    return parse(sources.fetch(url), hs, end, country)
+    return parse(sources.fetch(url), hs, end, country, stats=stats)
 
 
 def measure(vals, end):
@@ -134,6 +159,16 @@ def put(path, data):
     tmp.replace(path)
 
 
+def summary_text(data):
+    geo = sum(" " in name for name in data["errors"])
+    pending = len(data["errors"]) - data["skipped"]
+    return (
+        f"관세청 품목 비교 {len(data['rows'])}/{data['scope']}개 · 국가별 누락 {geo}건"
+        f" · API 요청 {data['calls']}회 · 저장 자료 재사용 {data['cached']}건"
+        f" · 요청 후 미확인 {pending}건 · 미조회 {data['skipped']}건"
+    )
+
+
 def run(folder, key, today=None, refresh=False, products=None):
     today = today or datetime.now(sources.KST).date()
     end = period(today)
@@ -147,26 +182,37 @@ def run(folder, key, today=None, refresh=False, products=None):
         "rows": [],
         "errors": {},
         "calls": 0,
+        "cached": 0,
+        "skipped": 0,
+        "detail_rows": 0,
+        "direct_rows": 0,
     }
     blocked = set()
 
-    def read(hs, country=""):
+    def read(hs, country):
         path = cache / (hs + "_" + (country or "WORLD") + ".json")
         source = "country" if country else "world"
         if path.exists() and not refresh:
-            item = json.loads(path.read_text(encoding="utf-8"))
-            if item["date"] == str(today) or (
-                item["date"] >= shift(end, 1)[:4] + "-" + shift(end, 1)[4:] + "-17"
-                and len(item["months"]) == 12
-            ):
-                return item
+            try:
+                item = json.loads(path.read_text(encoding="utf-8"))
+                if item["date"] == str(today) or (
+                    item["date"] >= shift(end, 1)[:4] + "-" + shift(end, 1)[4:] + "-17"
+                    and len(item["months"]) == 12
+                ):
+                    # A damaged cache entry must not stop other products.
+                    result = {"date": item["date"], **measure(item["months"], end)}
+                    out["cached"] += 1
+                    return result
+            except (ValueError, KeyError, TypeError, IndexError):
+                pass
         if source in blocked:
-            raise Invalid("연속 오류로 중단")
+            out["skipped"] += 1
+            raise Invalid("연속 통신·API 오류로 미조회")
         vals = {}
         for t in (end, shift(end, -12)):
             out["calls"] += 1
             time.sleep(0.16)
-            vals.update(query(key, hs, t, country))
+            vals.update(query(key, hs, t, country, stats=out))
         item = {"date": str(today), **measure(vals, end)}
         put(path, item)
         return item
@@ -176,23 +222,28 @@ def run(folder, key, today=None, refresh=False, products=None):
     def attempt(hs, country=""):
         group = "country" if country else "world"
         try:
+            before = out["calls"]
             result = read(hs, country)
-            failures[group] = 0
+            if out["calls"] > before:
+                failures[group] = 0
             return result
         except Exception as exc:
-            # External exceptions may contain the API key. Only our own messages are safe.
-            message = str(exc) if type(exc) is Invalid else "통신 또는 형식 오류"
+            # External exceptions may include a URL containing serviceKey.
+            message = (
+                str(exc)
+                if type(exc) in (Invalid, ServiceError)
+                else "통신 또는 형식 오류"
+            )
             if type(exc) is RuntimeError and re.fullmatch(r"HTTP [0-9]{3}", str(exc)):
                 message = str(exc)
             out["errors"][hs + (" " + country if country else "")] = message
-            if message not in {
-                "자료 없음",
-                "최근 또는 전년 3개월 누락",
-                "금액 또는 중량 기준 부족",
-            }:
-                failures[group] += 1
-            if failures[group] >= 3:
-                blocked.add(group)
+            if group not in blocked:
+                if isinstance(exc, Invalid) and not isinstance(exc, ServiceError):
+                    failures[group] = 0
+                else:
+                    failures[group] += 1
+                if failures[group] >= 3:
+                    blocked.add(group)
             return None
 
     for i, hs in enumerate(products, 1):

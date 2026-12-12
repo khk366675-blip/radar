@@ -89,7 +89,8 @@ class LauncherTests(unittest.TestCase):
             )
         for bad in [
             "",
-            "<hsCode>3304991234</hsCode>",
+            "<hsCode>3304981234</hsCode>",
+            "<hsCode>33049912</hsCode>",
             "<hsCode>330499</hsCode><hsCd>123456</hsCd>",
         ]:
             with self.assertRaises(customs.Invalid):

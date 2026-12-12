@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from html import escape
 from importlib.resources import files
 
-from . import contracts
+from . import contracts, customs
 from .financial_view import render_finance
 from .research import euro, render
 from .sources import KST, TW
@@ -436,7 +436,7 @@ def report(root, days, sample=False):
         if log
         else "공시 수집 전"
     )
-    s += f"<header><b>RADAR　 /　 0.5.0</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
+    s += f"<header><b>RADAR　 /　 0.5.1</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
     if sample:
         s += "<section><b>2026년 12월 12일 고정 예시</b><p>Eurostat 2026년 3분기 자료와 KIND 상장사 주요제품을 연결한 결과입니다. OpenDART와 관세청을 제외했습니다. PC에서 1번을 실행하면 별도의 보고서가 생성됩니다.</p></section>"
     s += (
@@ -468,16 +468,22 @@ def report(root, days, sample=False):
             .astimezone(KST)
             .strftime("%Y-%m-%d %H:%M")
         )
-        s += f"<p>일일 수집 시작 {timestamp} KST · 관세청 실행일 {e(cx.get('date', '미실행'))} · 당시 API 요청 {e(cx.get('calls', 0))}회</p>"
-    if "품목 범위 확인" in str(cx.get("errors", {})):
-        s += "<p><strong>관세청 구버전 결과 · 1번으로 다시 조회하세요. 10~12번은 관세청을 갱신하지 않습니다.</strong></p>"
+        s += f"<p>일일 수집 시작 {timestamp} KST</p>"
+    if "skipped" in cx:
+        s += f'<p><a href="#exports">한국 수출</a> · 실행일 {e(cx["date"])} · {e(customs.summary_text(cx))}</p>'
+        if cx["errors"]:
+            s += "<p>13번으로 관세청만 다시 조회할 수 있습니다. 성공한 자료는 재사용합니다.</p>"
+    elif cx:
+        s += f"<p>관세청 실행일 {e(cx.get('date', '미실행'))} · 당시 API 요청 {e(cx.get('calls', 0))}회</p>"
+        if cx.get("errors"):
+            s += "<p><strong>관세청 구버전 결과 · 13번으로 관세청만 다시 조회하세요.</strong></p>"
     stamp = root / "contract_attempt.json"
     if stamp.exists():
         saved = json.loads(stamp.read_text(encoding="utf8"))
         s += f"<p>10번 계약 분석 · {e(saved['at'])} KST · 목록 기준일 {e(saved['ref'])} · 성공 {e(saved['total'])}건 · 실패 {e(saved['failed'])}건</p>"
     if not cx.get("rows"):
         failures.append("관세청 비교 불가")
-    elif cx.get("date") != str(today):
+    elif cx.get("date", "") < str(today):
         failures.append("관세청 이전 실행")
     elif cx.get("errors"):
         failures.append("관세청 일부 누락")
@@ -534,4 +540,6 @@ def report(root, days, sample=False):
         + TW
         + '">TWSE 월매출 원문 ↗</a></section><small>개인 리서치용 · 1차 선별 단계 · 수급 및 매크로 제외</small></main></html>'
     )
-    (root / "report.html").write_text(s, encoding="utf-8")
+    tmp = root / "report.html.tmp"
+    tmp.write_text(s, encoding="utf-8")
+    tmp.replace(root / "report.html")

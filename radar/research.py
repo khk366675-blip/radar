@@ -73,7 +73,9 @@ def render(root, today, dart, ir, table, link):
     listed = load("listed.json")
     rows = obj.get("rows", [])
     picks = [r for r in rows if r["pick"]]
-    names = {r["hs"] for r in picks} if obj.get("end") == period(today) else set()
+    # A customs-only retry can be newer than the last daily DART run.
+    trade_date = max(today, date.fromisoformat(obj["date"])) if obj else today
+    names = {r["hs"] for r in picks} if obj.get("end") == period(trade_date) else set()
     european = {r["hs"] for r in eu.get("candidates", []) if r["status"] == "2차 통과"}
 
     def basis(hs):
@@ -100,7 +102,9 @@ def render(root, today, dart, ir, table, link):
     tab = '<section id="exports"><h2>한국 수출 변화</h2>'
     if obj:
         tab += f"<p>자료 기준 {escape(obj['end'])} · 실행 {escape(obj['date'])} · {len(rows)} / {obj['scope']}개 비교 · <b>{str(len(picks)) + '개 통과' if rows else '판정 보류'}</b></p>"
-        if obj["end"] != period(today) or obj["date"] != str(today):
+        if "detail_rows" in obj:
+            tab += f"""<p>이번 API 응답에서 집계한 HS10 세부 행 {int(obj["detail_rows"]):,}개 · HS6 직접 응답 {int(obj["direct_rows"]):,}개 · 저장 자료 재사용 {int(obj["cached"])}건</p>"""
+        if obj["end"] != period(trade_date) or obj["date"] < str(today):
             tab += (
                 "<strong>이전 수집 결과입니다. 기준월과 실행일을 확인하세요.</strong>"
             )
@@ -151,8 +155,9 @@ def render(root, today, dart, ir, table, link):
             + "</details>"
         )
         if obj["errors"]:
+            tab += "<p>국가별 미확인 건은 해당 국가의 수치만 보류했다. 13번으로 관세청만 재시도할 수 있다.</p>"
             tab += (
-                f"<details><summary>미확인 조회 {len(obj['errors'])}건</summary>"
+                f"<details{' open' if not rows else ''}><summary>미확인 조회 {len(obj['errors'])}건</summary>"
                 + table(
                     ["코드", "사유"],
                     [[escape(k), escape(v)] for k, v in obj["errors"].items()],

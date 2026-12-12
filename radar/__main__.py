@@ -22,6 +22,7 @@ def main():
             "contracts",
             "market",
             "focus",
+            "customs",
         ],
     )
     p.add_argument("--data", type=Path, default=Path("data"))
@@ -51,7 +52,7 @@ def main():
     if args.mode == "forget":
         keys.delete_saved()
         return 0
-    if args.mode in ("daily", "keys"):
+    if args.mode in ("daily", "keys", "customs"):
         try:
             portal = keys.configure(args.ask_key or args.mode == "keys")
             if (
@@ -65,19 +66,19 @@ def main():
         if portal:
             try:
                 summary = customs.run(root, portal, refresh=args.refresh_customs)
-                print(
-                    "관세청 비교",
-                    len(summary["rows"]),
-                    "조회 누락",
-                    len(summary["errors"]),
-                )
+                print(customs.summary_text(summary))
                 if summary["errors"]:
+                    print("첫 미확인 사유 ·", next(iter(summary["errors"].values())))
                     rc = 2
             except Exception:
                 print("관세청 수집 중단 · 기존 데이터와 저장 위치를 확인하세요.")
                 rc = 2
         else:
             print("공공데이터포털 키 미설정 · 관세청 수집 생략")
+            if args.mode == "customs":
+                print("2번에서 키를 등록하세요.")
+                return 1
+    if args.mode in ("daily", "keys"):
         stats = collect(root, args.days, args.pdf)
         if any(v[0].startswith("오류") for v in stats.values()):
             rc = 2
