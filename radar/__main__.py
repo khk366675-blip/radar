@@ -3,7 +3,7 @@ import sys
 from argparse import ArgumentParser
 from pathlib import Path
 
-from . import contracts, customs, financials, keys
+from . import business, contracts, customs, financials, keys
 from .collect import collect
 from .report import report
 from .trade import load, screen
@@ -23,6 +23,7 @@ def main():
             "market",
             "focus",
             "customs",
+            "business",
         ],
     )
     p.add_argument("--data", type=Path, default=Path("data"))
@@ -32,11 +33,14 @@ def main():
     )
     p.add_argument("--refresh-customs", action="store_true", help="관세청 캐시 갱신")
     p.add_argument("--pdf", action="store_true", help="KIND PDF 다운로드 및 중복 검사")
+    p.add_argument("--limit", type=int, default=60, help="사업보고서 수집 기업 수")
     p.add_argument("--quarter", help="예: 2026Q3")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--offline", action="store_true")
     group.add_argument("--refresh", action="store_true")
     args = p.parse_args()
+    if not 1 <= args.limit <= 5000:
+        p.error("--limit 범위는 1~5000")
     if not 1 <= args.days <= 31:
         p.error("--days 범위는 1~31")
     if args.mode != "trade" and (
@@ -84,6 +88,20 @@ def main():
             rc = 2
         if stats.get("dart", [""])[0] == "정상":
             rc = max(rc, financials.run(root, "market", args.days))
+    if args.mode == "business" or (
+        args.mode in ("daily", "keys") and (root / "business" / "index.json").exists()
+    ):
+        if args.mode == "business":
+            keys.configure(False)
+        try:
+            status = business.run(root, args.limit if args.mode == "business" else 20)
+            if status == 1 and args.mode == "business":
+                return 1
+            if status:
+                rc = 2
+        except Exception as ex:
+            print("사업보고서 수집 중단 · 이전 결과 유지", type(ex).__name__)
+            rc = 2
     if args.mode in {"market", "focus"}:
         if args.mode == "market":
             keys.configure(False)

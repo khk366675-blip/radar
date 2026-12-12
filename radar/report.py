@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from html import escape
 from importlib.resources import files
 
-from . import contracts, customs
+from . import contracts, customs, discover
 from .financial_view import render_finance
 from .research import euro, render
 from .sources import KST, TW
@@ -436,7 +436,7 @@ def report(root, days, sample=False):
         if log
         else "공시 수집 전"
     )
-    s += f"<header><b>RADAR　 /　 0.5.1</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
+    s += f"<header><b>RADAR　 /　 0.6.0</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
     if sample:
         s += "<section><b>2026년 12월 12일 고정 예시</b><p>Eurostat 2026년 3분기 자료와 KIND 상장사 주요제품을 연결한 결과입니다. OpenDART와 관세청을 제외했습니다. PC에서 1번을 실행하면 별도의 보고서가 생성됩니다.</p></section>"
     s += (
@@ -445,10 +445,11 @@ def report(root, days, sample=False):
             f'<a href="#{k}">{name}</a>'
             for k, name in [
                 ("state", "수집 상태"),
+                ("discover", "전 종목 발굴"),
                 ("financials", "분기 실적"),
                 ("orders", "공급계약 분석"),
                 ("contracts", "공급계약과 IR"),
-                ("leads", "확인할 회사"),
+                ("leads", "품목으로 찾은 회사"),
                 ("exports", "한국 수출"),
                 ("foreign", "해외 사건"),
                 ("local", "국내 공시"),
@@ -500,10 +501,13 @@ def report(root, days, sample=False):
         )
         + "</details></section>"
     )
+    trade_links = {}
+    research_html = render(root, today, dart, kind, table, a, trade_links)
+    s += discover.panel(root, trade_links, dart, detail)
     s += render_finance(root)
     s += contract_dashboard(dart, detail)
     s += contract_view(dart, kind, codes)
-    s += render(root, today, dart, kind, table, a)
+    s += research_html
     s += (
         '<section id="foreign"><h2>해외 사건 후보</h2><p>제목에 사건 유형을 나타내는 단어가 있는 자료다. 대상 제품, 시행일, 국내 기업 노출은 원문 확인이 필요하다.</p>'
         + news

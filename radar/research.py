@@ -63,7 +63,7 @@ def euro(root, today):
     return {}
 
 
-def render(root, today, dart, ir, table, link):
+def render(root, today, dart, ir, table, link, trade_links=None):
     def load(name):
         path = root / name
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -173,12 +173,15 @@ def render(root, today, dart, ir, table, link):
         key=lambda hs: (hs not in names or hs not in european, hs not in names, hs),
     )
     signals = list(match(listed.get("items", []), pool))
+    if trade_links is not None:
+        for hs, x, _ in signals:
+            trade_links.setdefault(x["code"], []).append(hs)
     companies = {x["code"] for _, x, _ in signals}
     stock = (
-        '<section id="leads"><h2>공시로 확인할 회사　' + str(len(companies)) + "곳</h2>"
+        '<section id="leads"><h2>품목으로 찾은 회사　' + str(len(companies)) + "곳</h2>"
     )
     if not rows:
-        stock = stock.replace("공시로 확인할 회사　0곳", "품목 기반 선별 보류")
+        stock = stock.replace("품목으로 찾은 회사　0곳", "품목 기반 선별 보류")
         stock += "<strong>관세청 비교 자료 없음 · 한국 수출을 이용한 선별 보류</strong>"
     if eu.get("bundled"):
         stock += "<p>EU는 2026년 3분기 동봉 자료를 사용했다. 실시간 갱신 자료와 구분한다.</p>"

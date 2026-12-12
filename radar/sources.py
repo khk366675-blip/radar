@@ -249,6 +249,7 @@ def listings(raw):
             "name": name,
             "market": "코스닥" if mkt == "코스닥" else "코스피",
             "code": code,
+            "industry": " ".join(fields[3].split()) if len(fields) > 3 else "",
             "products": " ".join(fields[4].split()) if len(fields) > 4 else "",
         }
     if not found:
