@@ -3,7 +3,7 @@ import sys
 from argparse import ArgumentParser
 from pathlib import Path
 
-from . import contracts, customs, keys
+from . import contracts, customs, financials, keys
 from .collect import collect
 from .report import report
 from .trade import load, screen
@@ -12,7 +12,17 @@ from .trade import load, screen
 def main():
     p = ArgumentParser(description="Radar · 국내 상장사 리서치")
     p.add_argument(
-        "mode", choices=["daily", "trade", "report", "keys", "forget", "contracts"]
+        "mode",
+        choices=[
+            "daily",
+            "trade",
+            "report",
+            "keys",
+            "forget",
+            "contracts",
+            "market",
+            "focus",
+        ],
     )
     p.add_argument("--data", type=Path, default=Path("data"))
     p.add_argument("--days", type=int, default=7)
@@ -28,8 +38,14 @@ def main():
     args = p.parse_args()
     if not 1 <= args.days <= 31:
         p.error("--days 범위는 1~31")
-    if args.mode != "trade" and (args.offline or args.refresh or args.quarter):
-        p.error("분기 옵션은 trade 전용")
+    if args.mode != "trade" and (
+        args.offline
+        or args.refresh
+        or (args.quarter and args.mode not in {"market", "focus"})
+    ):
+        p.error(
+            "--offline 및 --refresh는 trade 전용, --quarter는 trade, market, focus 전용"
+        )
     root = args.data
     rc = 0
     if args.mode == "forget":
@@ -65,6 +81,12 @@ def main():
         stats = collect(root, args.days, args.pdf)
         if any(v[0].startswith("오류") for v in stats.values()):
             rc = 2
+        if stats.get("dart", [""])[0] == "정상":
+            rc = max(rc, financials.run(root, "market", args.days))
+    if args.mode in {"market", "focus"}:
+        if args.mode == "market":
+            keys.configure(False)
+        rc = financials.run(root, args.mode, args.days, args.quarter, refresh=True)
     if args.mode == "contracts":
         rc = contracts.from_saved_list(root, args.days)
         if rc == 1:

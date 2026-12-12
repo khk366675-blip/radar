@@ -416,6 +416,17 @@ def from_saved_list(root, days):
             today,
             datetime.now(timezone.utc).isoformat(),
         )
+        from .customs import put
+
+        put(
+            root / "contract_attempt.json",
+            {
+                "at": datetime.now(sources.KST).strftime("%Y-%m-%d %H:%M"),
+                "ref": str(today),
+                "total": total,
+                "failed": failed,
+            },
+        )
         print("공급계약 본문", total, "신규·변경", added, "실패", failed)
         return 2 if failed else 0
     finally:

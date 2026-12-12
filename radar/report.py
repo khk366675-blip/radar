@@ -6,6 +6,7 @@ from html import escape
 from importlib.resources import files
 
 from . import contracts
+from .financial_view import render_finance
 from .research import euro, render
 from .sources import KST, TW
 from .store import connect, latest
@@ -435,7 +436,7 @@ def report(root, days, sample=False):
         if log
         else "공시 수집 전"
     )
-    s += f"<header><b>RADAR　 /　 0.4.0</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
+    s += f"<header><b>RADAR　 /　 0.5.0</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
     if sample:
         s += "<section><b>2026년 12월 12일 고정 예시</b><p>Eurostat 2026년 3분기 자료와 KIND 상장사 주요제품을 연결한 결과입니다. OpenDART와 관세청을 제외했습니다. PC에서 1번을 실행하면 별도의 보고서가 생성됩니다.</p></section>"
     s += (
@@ -444,6 +445,7 @@ def report(root, days, sample=False):
             f'<a href="#{k}">{name}</a>'
             for k, name in [
                 ("state", "수집 상태"),
+                ("financials", "분기 실적"),
                 ("orders", "공급계약 분석"),
                 ("contracts", "공급계약과 IR"),
                 ("leads", "확인할 회사"),
@@ -460,6 +462,19 @@ def report(root, days, sample=False):
     s += '<section id="state"><h2>수집 상태</h2>'
     cp = root / "customs.json"
     cx = json.loads(cp.read_text(encoding="utf-8")) if cp.exists() else {}
+    if latest_run:
+        timestamp = (
+            datetime.fromisoformat(latest_run)
+            .astimezone(KST)
+            .strftime("%Y-%m-%d %H:%M")
+        )
+        s += f"<p>일일 수집 시작 {timestamp} KST · 관세청 실행일 {e(cx.get('date', '미실행'))} · 당시 API 요청 {e(cx.get('calls', 0))}회</p>"
+    if "품목 범위 확인" in str(cx.get("errors", {})):
+        s += "<p><strong>관세청 구버전 결과 · 1번으로 다시 조회하세요. 10~12번은 관세청을 갱신하지 않습니다.</strong></p>"
+    stamp = root / "contract_attempt.json"
+    if stamp.exists():
+        saved = json.loads(stamp.read_text(encoding="utf8"))
+        s += f"<p>10번 계약 분석 · {e(saved['at'])} KST · 목록 기준일 {e(saved['ref'])} · 성공 {e(saved['total'])}건 · 실패 {e(saved['failed'])}건</p>"
     if not cx.get("rows"):
         failures.append("관세청 비교 불가")
     elif cx.get("date") != str(today):
@@ -479,6 +494,7 @@ def report(root, days, sample=False):
         )
         + "</details></section>"
     )
+    s += render_finance(root)
     s += contract_dashboard(dart, detail)
     s += contract_view(dart, kind, codes)
     s += render(root, today, dart, kind, table, a)
