@@ -90,12 +90,13 @@ def menu():
     if data is None:
         return
     while True:
-        print("\nRADAR  0.3.1   |   수집 기록", data)
+        print("\nRADAR  0.4.0   |   수집 기록", data)
         print("1  일일 수집                 2  API 키 설정 및 확인")
         print("3  KIND PDF 포함 수집        4  최근 보고서 열기")
         print("5  저장된 키 삭제            6  탐색기에서 보고서 찾기")
         print("7  저장 위치 변경            8  EU 분기 통계 갱신")
-        print("9  기존 자료로 보고서 재생성   0  종료")
+        print("9  기존 자료로 보고서 재생성  10  저장한 공시의 공급계약 분석")
+        print("0  종료")
         choice = input("> ").strip()
         report = data / "report.html"
         if choice in {"0", ""}:
@@ -106,7 +107,7 @@ def menu():
         if choice == "7":
             data = choose() or data
             continue
-        if choice not in {"1", "2", "3", "5", "8", "9"}:
+        if choice not in {"1", "2", "3", "5", "8", "9", "10"}:
             continue
         mode = {
             "1": "daily",
@@ -115,6 +116,7 @@ def menu():
             "5": "forget",
             "8": "trade",
             "9": "report",
+            "10": "contracts",
         }[choice]
         command = [
             sys.executable,
@@ -140,7 +142,7 @@ def menu():
             print("일부 자료가 누락됐습니다. 보고서에서 수집 상태를 확인하세요.")
         elif status:
             print("실행을 마치지 못했습니다. 4번은 이전 보고서를 엽니다.")
-        if mode in {"daily", "trade", "report"} and status in {0, 2}:
+        if mode in {"daily", "trade", "report", "contracts"} and status in {0, 2}:
             show(report)
 
 

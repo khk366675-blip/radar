@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from html import escape
 from importlib.resources import files
 
+from . import contracts
 from .research import euro, render
 from .sources import KST, TW
 from .store import connect, latest
@@ -19,6 +20,7 @@ SOURCES = {
     "pr_industry": "PR · 제조",
     "pr_retail": "PR · 소비재",
     "dart": "OpenDART",
+    "contracts": "공급계약 본문 (일일 수집 시점)",
     "pdf": "KIND PDF",
 }
 RULES = [
@@ -79,8 +81,207 @@ def table(headers, rows):
     )
 
 
+def contract_dashboard(dart, details):
+    groups = contracts.summarize(dart, details)
+    ranked, review, changes, missing = (
+        groups[k] for k in ("ranked", "review", "changes", "missing")
+    )
+    available = len(ranked) + len(review) + len(changes)
+    if not available:
+        why = (
+            "저장한 공시 목록이 있으면 메뉴 10번으로 본문을 수집하세요."
+            if missing
+            else "조회 기간의 공시와 수집 상태를 확인하세요."
+        )
+        return (
+            '<section id="orders"><h2>공급계약 분석</h2><p>분석할 본문 없음 · '
+            + why
+            + "</p></section>"
+        )
+
+    def won(n):
+        return "—" if n is None else f"{n / 1e8:,.2f}"
+
+    def val(n):
+        return "—" if n is None else f"{n:,.2f}%"
+
+    def firm(x):
+        return (
+            a(x, x["title"].split(" · ", 1)[0])
+            + "<br><small>"
+            + e(x["code"])
+            + "　"
+            + e(x["day"][5:])
+            + "</small>"
+        )
+
+    def subject(x):
+        return (
+            '<div class="subject">'
+            + e(x["subject"])
+            + "<br><small>"
+            + e(x["party"] or "상대 미확인")
+            + "</small></div>"
+        )
+
+    def span(x):
+        return e(x["start"] or "미정") + "<br>" + e(x["end"] or "미정")
+
+    def notes(x):
+        flags = list(dict.fromkeys(x["issues"] + x["flags"]))
+        return '<div class="note">' + ("<br>".join(map(e, flags)) or "—") + "</div>"
+
+    def source(x):
+        fields = [
+            ("계약·해지금액", x["amount"]),
+            ("확정분", x["confirmed"]),
+            ("조건부", x["contingent"]),
+            ("최근 매출", x["sales"]),
+        ]
+        exact = "<br>".join(f"{label} {n:,}원" for label, n in fields if n is not None)
+        return (
+            "<details><summary>원 단위</summary>"
+            + exact
+            + "<br>수주·해지일 "
+            + e(x["signed"] or "미확인")
+            + "<br>"
+            + e(x["region"] or "")
+            + "</details>"
+        )
+
+    def newrow(x):
+        return [
+            firm(x),
+            subject(x),
+            won(x["amount"]) + source(x),
+            val(x["ratio"]),
+            span(x),
+            "<b>" + val(x["scale"]) + "</b>" if x in ranked else "보류",
+            notes(x),
+        ]
+
+    head = [
+        "회사 · 원문",
+        "계약명 / 상대",
+        "총액(억 원)",
+        "공시 비율",
+        "시작 / 종료",
+        "기간 반영",
+        "점검 사항",
+    ]
+
+    def update(x):
+        delta = []
+        if x["tag"] == "해지·철회":
+            delta.append(
+                "해지액 " + won(x["amount"]) + "억 원"
+                if x["amount"] is not None
+                else "해지액 확인 필요"
+            )
+        if x.get("delta") is not None:
+            delta.append(
+                f"{won(x['old_amount'])} → {won(x['amount'])}억 원<br>증감 {x['delta'] / 1e8:+,.2f}억 원"
+            )
+        if x.get("moved_days") is not None:
+            delta.append(
+                f"{e(x['old_end'])} → {e(x['end'])}<br>종료일 {x['moved_days']:+,}일"
+            )
+        return [
+            firm(x),
+            e(x["tag"])
+            + ("<br><small>자회사 공시</small>" if "자회사 공시" in x["flags"] else ""),
+            subject(x),
+            ("<br>".join(delta) or "원문 대조 필요")
+            + source(x)
+            + (
+                "<strong>" + e(" · ".join(x["issues"])) + "</strong>"
+                if x["issues"]
+                else ""
+            ),
+            '<div class="subject">' + e(x.get("reason") or "—") + "</div>",
+        ]
+
+    cancel = sum(x["tag"] == "해지·철회" for x in changes)
+    body = """<section id="orders"><style>
+    #orders .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:8px;margin:14px 0}
+    #orders .tiles div{background:#edf5f6;padding:12px 14px;border-radius:8px;font-size:13px}
+    #orders .tiles b{display:block;font-size:23px;color:#00675f}
+    #orders .subject,#orders .note{white-space:normal;overflow-wrap:anywhere;width:200px}
+    #orders .note{width:120px;font-size:13px;color:#815124}
+    #orders td:has(a){min-width:140px}#orders td:first-child{min-width:145px}
+    #orders h3{font-size:17px;margin-bottom:5px}#orders td b{color:#00675f}
+    #orders tr:hover td{background:#f3f8fa}#orders td details{margin:3px 0;font-size:12px}
+    #orders .tiles div:nth-child(4) b{color:#ad4d23}
+    #orders input{padding:10px 14px;border:1px solid #abc4c5;border-radius:6px;font:inherit;width:min(350px,100%);background:#f8fcfc}
+    #orders .finder{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    #orders h3{scroll-margin-top:14px}
+    @media print{#orders .scroll{max-height:none;overflow:visible}#orders tr{break-inside:avoid}#orders .finder{display:none}}
+    </style><h2>공급계약 규모와 변경 내역</h2>"""
+    body += (
+        '<div class="tiles">'
+        + "".join(
+            f"<div>{label}<b>{n:,}건</b></div>"
+            for label, n in [
+                ("원문 분석", available),
+                ("체결 비교", len(ranked)),
+                ("체결 보류", len(review)),
+                ("해지·철회", cancel),
+                ("정정 등", len(changes) - cancel),
+                ("본문 미확인", len(missing)),
+            ]
+        )
+        + "</div>"
+    )
+    if missing:
+        body += "<strong>미확인 본문이 있어 일부 계약 변경을 놓칠 수 있습니다.</strong>"
+    body += """<div class="finder"><input id="deal-search" type="search" aria-label="공급계약 검색" placeholder="회사명 · 종목코드 · 계약명 검색"><small id="deal-count" aria-live="polite"></small></div>"""
+    body += "<h3>체결 공시 · 기간을 반영한 규모순</h3><p>최근 매출액과 비교한 계약 규모다. 1년이 넘는 계약은 총기간에 균등 배분하고, 단기계약은 연간으로 확대하지 않는다. 실제 매출 인식 시점과 수익성은 별도 확인이 필요하다.</p>"
+    body += "<details><summary>계산과 보류 기준</summary><p>확정금액이 기재되면 그 금액을, 확정분 구분이 없으면 계약총액을 사용한다. 최근 매출로 나누고 계약기간이 365일보다 길 때만 365를 곱한 뒤 계약 일수로 나눈다. 양쪽 날짜를 포함한다. 자회사 공시, 조건부 확정액 미확인, 금액·기간 결측, 수치 불일치 및 같은 기간에 확인한 후속 정정·해지 연결 건은 비교에서 제외한다. 계약별 표시이며 기업별로 합산하지 않는다.</p></details>"
+    body += table(head, [newrow(x) for x in ranked])
+    if review:
+        body += (
+            f"<details><summary>비교 보류 {len(review)}건과 사유</summary>"
+            + table(head, [newrow(x) for x in review])
+            + "</details>"
+        )
+    if changes:
+        found = sum("delta" in x for x in changes)
+        moved = sum("moved_days" in x for x in changes)
+        body += f"<h3 id=deal-change>정정 및 해지</h3><p>금액 전후 확인 {found}건 · 종료일 전후 확인 {moved}건. 두 항목은 겹칠 수 있다. 모회사와 자회사가 같은 거래를 공시할 수 있어 증감액을 합산하지 않는다.</p>"
+        body += table(
+            ["회사 · 원문", "구분", "계약명 / 상대", "확인한 변화", "공시 사유"],
+            [update(x) for x in changes],
+        )
+    if missing:
+        body += (
+            "<details><summary>본문 미확인 목록</summary>"
+            + table(["접수일", "공시"], [[e(x["day"]), a(x)] for x in missing])
+            + "</details>"
+        )
+    body += """<script>
+    (function(){
+      const field=document.getElementById('deal-search'), rows=Array.from(document.querySelectorAll('#orders tbody tr'));
+      const norm=s=>s.toLowerCase().replace(/ +/g,'');
+      const labels=rows.map(r=>norm(r.textContent));
+      field.addEventListener('input',function(){
+        const q=norm(field.value.trim()); let n=0;
+        rows.forEach((r,i)=>{
+          r.hidden=!!q&&!labels[i].includes(q);
+          if(!r.hidden){
+            n++;
+            const panel=r.closest('details');
+            if(panel && q)panel.open=true;
+          }
+        });
+        document.getElementById('deal-count').textContent=q?'검색 결과 '+n+'건':'';
+      });
+    })();
+    </script>"""
+    return body + "</section>"
+
+
 def contract_view(dart, kind, codes):
-    deals = [x for x in dart if re.search("공급계약|판매계약", x["title"])]
+    deals = [x for x in dart if contracts.kind(x["title"])]
     counts = {"체결": 0, "정정": 0, "해지·철회": 0, "기타": 0}
     linked = []
     docs = {}
@@ -89,16 +290,7 @@ def contract_view(dart, kind, codes):
         if code:
             docs.setdefault(code, []).append(ir)
     for x in deals:
-        title = x["title"].split(" · ", 1)[-1]
-        tag = (
-            "해지·철회"
-            if re.search("해지|철회|해제", title)
-            else "정정"
-            if "정정" in title
-            else "체결"
-            if "체결" in title
-            else "기타"
-        )
+        tag = contracts.kind(x["title"])
         counts[tag] += 1
         if x["code"] in docs:
             linked.append(
@@ -232,6 +424,7 @@ def report(root, days, sample=False):
                 for r in sorted(rows, key=lambda r: r["status"] != "2차 통과")
             ],
         )
+    detail = recent("contracts")
     db.close()
     s = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Radar · 산업 탐색</title>
 <style>*{box-sizing:border-box}body{background:#f3f6f8;color:#193244;margin:0;font:15px/1.65 system-ui,'Malgun Gothic',sans-serif;word-break:keep-all}main{max-width:1140px;margin:auto;padding:24px 15px}header{background:#112e40;color:white;border-radius:14px;padding:25px}header b{color:#76dfc6;letter-spacing:2px}h1,h2{letter-spacing:-.04em;line-height:1.4;margin:10px 0}h2{font-size:21px}p{margin:8px 0}section{padding:19px 18px;background:white;border:1px solid #d9e4e9;border-radius:14px;margin:16px 0}a,summary{color:#00675f}summary{cursor:pointer;font-weight:bold}details{margin:10px 0}table{width:100%;border-collapse:collapse;font:14px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}td,th{text-align:left;padding:10px 9px;vertical-align:top;border-bottom:1px solid #dde7eb;white-space:nowrap}td:has(a){white-space:normal;min-width:240px;word-break:normal;overflow-wrap:anywhere}th{background:#e7f3f2;position:sticky;top:0}strong{color:#ab481c}.scroll{max-height:440px;overflow:auto}nav{display:flex;flex-wrap:wrap;gap:16px;padding:12px 0 0}nav a{font-weight:650}small{color:#496275}</style><main>"""
@@ -242,7 +435,7 @@ def report(root, days, sample=False):
         if log
         else "공시 수집 전"
     )
-    s += f"<header><b>RADAR　 /　 0.3.1</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
+    s += f"<header><b>RADAR　 /　 0.4.0</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
     if sample:
         s += "<section><b>2026년 12월 12일 고정 예시</b><p>Eurostat 2026년 3분기 자료와 KIND 상장사 주요제품을 연결한 결과입니다. OpenDART와 관세청을 제외했습니다. PC에서 1번을 실행하면 별도의 보고서가 생성됩니다.</p></section>"
     s += (
@@ -251,6 +444,7 @@ def report(root, days, sample=False):
             f'<a href="#{k}">{name}</a>'
             for k, name in [
                 ("state", "수집 상태"),
+                ("orders", "공급계약 분석"),
                 ("contracts", "공급계약과 IR"),
                 ("leads", "확인할 회사"),
                 ("exports", "한국 수출"),
@@ -285,6 +479,7 @@ def report(root, days, sample=False):
         )
         + "</details></section>"
     )
+    s += contract_dashboard(dart, detail)
     s += contract_view(dart, kind, codes)
     s += render(root, today, dart, kind, table, a)
     s += (

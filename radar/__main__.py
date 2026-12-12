@@ -3,7 +3,7 @@ import sys
 from argparse import ArgumentParser
 from pathlib import Path
 
-from . import customs, keys
+from . import contracts, customs, keys
 from .collect import collect
 from .report import report
 from .trade import load, screen
@@ -11,7 +11,9 @@ from .trade import load, screen
 
 def main():
     p = ArgumentParser(description="Radar · 국내 상장사 리서치")
-    p.add_argument("mode", choices=["daily", "trade", "report", "keys", "forget"])
+    p.add_argument(
+        "mode", choices=["daily", "trade", "report", "keys", "forget", "contracts"]
+    )
     p.add_argument("--data", type=Path, default=Path("data"))
     p.add_argument("--days", type=int, default=7)
     p.add_argument(
@@ -63,6 +65,10 @@ def main():
         stats = collect(root, args.days, args.pdf)
         if any(v[0].startswith("오류") for v in stats.values()):
             rc = 2
+    if args.mode == "contracts":
+        rc = contracts.from_saved_list(root, args.days)
+        if rc == 1:
+            return rc
     if args.mode == "trade":
         if not args.quarter:
             p.error("--quarter 필요")

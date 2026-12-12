@@ -5,6 +5,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
+from . import contracts
 from . import sources as s
 from .store import connect, latest, save
 
@@ -74,6 +75,17 @@ def collect(root, days, pdf=False):
             record(k, "정상", len(rows), added)
         except Exception as ex:
             record(k, "오류 · " + safe_error(ex))
+    if status["dart"][0] == "정상":
+        try:
+            failed, total, added = contracts.collect(db, root, start, today, now)
+            record(
+                "contracts",
+                "정상" if not failed else f"오류 · {failed}건 실패",
+                total,
+                added,
+            )
+        except Exception as ex:
+            record("contracts", "오류 · " + safe_error(ex))
     if pdf:
         tasks, failed, pending = download_pdfs(db, root, start, today)
         record(
