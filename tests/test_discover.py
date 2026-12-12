@@ -73,7 +73,13 @@ class TestBusiness(unittest.TestCase):
         self.assertEqual(b.excerpts(doc), b.excerpts(DOC))
         self.assertEqual(
             b.meaningful(
-                ["사업구분 · 회사명 · 주요 사업내용 등", "제품 설명", "특수 측정 센서"]
+                [
+                    "사업구분 · 회사명 · 주요 사업내용 등",
+                    "제품 설명",
+                    "부문",
+                    "(나) 영업이익",
+                    "특수 측정 센서",
+                ]
             ),
             ["특수 측정 센서"],
         )
@@ -107,6 +113,90 @@ class TestBusiness(unittest.TestCase):
             self.assertEqual(result["document"], "분기보고서")
             self.assertEqual(result["refs"], [["분기보고서 20261114", rid]])
             self.assertFalse(result["tags"])
+
+    def test_prospectus_without_periodic_and_no_signal_change(self):
+        code = "0012X0"
+        entry = dict(filing(code=""), report_nm="[기재정정]투자설명서")
+        options = {
+            "status": "000",
+            "list": [
+                dict(entry, corp_code="99999999", rcept_no="20261201000222"),
+                dict(entry, stock_code="000000", rcept_no="20261201000111"),
+                dict(entry, report_nm="예비투자설명서", rcept_no="20261201000011"),
+                entry,
+                dict(entry, rcept_no="20260301000001"),
+            ],
+        }
+        prefix = f"""node2['text'] = "제2부 발행인에 관한 사항";
+node2['rcpNo'] = "{RID}";"""
+        main = MAIN.replace("사업보고서", "투자설명서").replace(
+            "var node1", prefix + "var node1"
+        )
+        responses = [
+            b'{"status":"013"}',
+            json.dumps(options).encode(),
+            main.encode(),
+            DOC.encode(),
+        ]
+        with patch.object(b.sources, "fetch", side_effect=responses) as fetch:
+            item = b.fetch_company(code, CORP, "X", {}, TODAY, {})
+            self.assertEqual(fetch.call_count, 4)
+        self.assertEqual(item["rid"], RID)
+        self.assertEqual(item["kind"], "투자설명서")
+        self.assertFalse(item["via_history"])
+        stocks = [dict(ITEM, code=code), ITEM]
+        market = {"period": "2026Q3", "rows": [row(ITEM["code"])]}
+        plain = d.discovery(stocks, market, [], [], {}, {})
+        enriched = d.discovery(
+            stocks, market, [], [], {code: dict(item, name=ITEM["name"])}, {}
+        )
+        self.assertEqual(
+            [(r["code"], r["tags"], r["growth"]) for r in plain],
+            [(r["code"], r["tags"], r["growth"]) for r in enriched],
+        )
+        self.assertEqual(enriched[-1]["refs"], [["투자설명서 20260319", RID]])
+        for page, corp in [
+            (main, ""),
+            (main, "99999999"),
+            (main.replace("제2부", "제1부"), CORP),
+            (main.replace(prefix, ""), CORP),
+        ]:
+            with self.assertRaises(b.Missing):
+                b.business_url(page, RID, corp, b.PROSPECTUS)
+
+    def test_missing_is_not_api_failure_and_withdrawal_blocks(self):
+        for response in [
+            {"status": "020"},
+            {"status": "000", "list": [filing(code="999999")]},
+        ]:
+            with patch.object(
+                b.sources, "fetch", return_value=json.dumps(response).encode()
+            ) as fetch:
+                with self.assertRaises(b.Missing):
+                    b.fetch_company(ITEM["code"], CORP, "X", {}, TODAY, {})
+                self.assertEqual(fetch.call_count, 1)
+        listings = {
+            "status": "000",
+            "list": [
+                dict(filing(), report_nm="철회신고서"),
+                dict(filing(), report_nm="투자설명서"),
+            ],
+        }
+        with patch.object(
+            b.sources,
+            "fetch",
+            side_effect=[b'{"status":"013"}', json.dumps(listings).encode()],
+        ):
+            with self.assertRaisesRegex(b.Missing, "철회"):
+                b.fetch_company(ITEM["code"], CORP, "X", {}, TODAY, {})
+
+    def test_no_downgrade_from_prior_periodic(self):
+        with patch.object(
+            b.sources, "fetch", return_value=b'{"status":"013"}'
+        ) as fetch:
+            with self.assertRaisesRegex(b.Missing, "이전 자료 유지"):
+                b.fetch_company(ITEM["code"], CORP, "X", {}, TODAY, dict(rid=RID))
+            self.assertEqual(fetch.call_count, 1)
 
     def test_identity_errors_do_not_trigger_fallback(self):
         with (

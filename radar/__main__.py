@@ -33,7 +33,7 @@ def main():
     )
     p.add_argument("--refresh-customs", action="store_true", help="관세청 캐시 갱신")
     p.add_argument("--pdf", action="store_true", help="KIND PDF 다운로드 및 중복 검사")
-    p.add_argument("--limit", type=int, default=60, help="사업보고서 수집 기업 수")
+    p.add_argument("--limit", type=int, default=60, help="사업 내용 수집 기업 수")
     p.add_argument("--quarter", help="예: 2026Q3")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--offline", action="store_true")
@@ -100,7 +100,7 @@ def main():
             if status:
                 rc = 2
         except Exception as ex:
-            print("사업보고서 수집 중단 · 이전 결과 유지", type(ex).__name__)
+            print("사업 내용 수집 중단 · 이전 결과 유지", type(ex).__name__)
             rc = 2
     if args.mode in {"market", "focus"}:
         if args.mode == "market":

@@ -1,4 +1,4 @@
-"""Build a resumable index of periodic product and sales disclosures for all listings."""
+"""Build a resumable index of DART product and sales disclosures for all listings."""
 
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ from . import sources
 from .contracts import cells, clean, decode
 from .customs import put
 from .financials import API, DART
+
+PARSER_VERSION = 3
+PROSPECTUS = "투자설명서"
 
 
 class Missing(ValueError):
@@ -50,11 +53,42 @@ def filing_choices(code, corp, key, today):
             key_type = "annual" if match[1] == "사업보고서" else "interim"
             row = (match[2], item["rcept_no"], match[1])
             choices[key_type] = max(choices.get(key_type, ()), row)
-    if not choices:
-        raise Missing("정기보고서 미확인")
+    if not choices and response.get("list"):
+        raise Missing("정기보고서 식별 불가")
     return [
         (choices[k][1], choices[k][2]) for k in ("annual", "interim") if k in choices
     ]
+
+
+def prospectus_id(code, corp, key, today):
+    """Search the issuer's recent filings only when periodic disclosures are absent."""
+    params = {
+        "crtfc_key": key,
+        "corp_code": corp,
+        "bgn_de": (today - timedelta(days=180)).strftime("%Y%m%d"),
+        "end_de": today.strftime("%Y%m%d"),
+        "sort": "date",
+        "sort_mth": "desc",
+        "page_count": 100,
+    }
+    response = json.loads(sources.fetch(API + "list.json?" + urlencode(params)))
+    if response.get("status") not in {"000", "013"}:
+        raise Missing("투자설명서 목록 오류")
+    for item in response.get("list") or []:
+        # Filings from before listing may have no exchange ticker.
+        if item.get("corp_code") != corp or (
+            item.get("stock_code") or ""
+        ).strip() not in {"", code}:
+            continue
+        title = re.sub(r"\s+", "", item.get("report_nm", ""))
+        if "철회신고서" in title:
+            raise Missing("철회 공시 확인 필요")
+        if re.fullmatch(r"(?:\[[^\]]+\])*투자설명서", title):
+            rid = item.get("rcept_no", "")
+            if re.fullmatch("[0-9]{14}", rid):
+                return rid
+            break
+    raise Missing("정기보고서·투자설명서 미확인")
 
 
 def history(page):
@@ -74,12 +108,18 @@ def history(page):
 
 
 def business_url(page, rid, corp, kind="사업보고서"):
-    if kind not in {"사업보고서", "분기보고서", "반기보고서"} or not re.search(
-        r"<title>[^<]*/[^/<]*" + kind + "/", page
-    ):
-        raise Missing("정기보고서 유형 확인")
+    if kind not in {
+        "사업보고서",
+        "분기보고서",
+        "반기보고서",
+        PROSPECTUS,
+    } or not re.search(r"<title>[^<]*/[^/<]*" + kind + "/", page):
+        raise Missing("공시 유형 확인")
+    if kind == PROSPECTUS and not re.fullmatch(r"[0-9]{8}", corp):
+        raise Missing("투자설명서 법인코드 필요")
     if corp and f"openCorpInfoNew('{corp}'" not in page:
         raise Missing("법인코드 불일치")
+    issuer_section = kind != PROSPECTUS
     fields = ("rcpNo", "dcmNo", "eleId", "offset", "length", "dtd")
     for part in re.split(r"""(?=node\d+\[["']text["']\]\s*=)""", page):
         block = part[:2000]
@@ -91,7 +131,11 @@ def business_url(page, rid, corp, kind="사업보고서"):
         )
         values = dict(pairs)
         title = re.sub(r"\s+", "", clean(values.get("text", "")))
-        if not re.fullmatch(r"(?:II|Ⅱ|2)[.]?사업의내용", title):
+        if kind == PROSPECTUS and re.match(r"제\d+부", title):
+            issuer_section = (
+                title == "제2부발행인에관한사항" and values.get("rcpNo") == rid
+            )
+        if not issuer_section or not re.fullmatch(r"(?:II|Ⅱ|2)[.]?사업의내용", title):
             continue
         if values.get("rcpNo") != rid or not all(
             re.fullmatch("[0-9]+", values.get(k, "")) for k in fields[:-1]
@@ -111,7 +155,7 @@ def meaningful(lines):
         value = re.sub(r"\s+", "", line)
         return bool(
             re.fullmatch(
-                r"(?:[가-힣][.]|\([가-힣]\)|[0-9]+[.])?(?:설명|브랜드|사업구분|주요사업내용(?:등)?|매출액|매출총이익|총매출액|내부매출액|비고|주요제품및서비스|대상회사|대상품목별|제품명|제품설명|회사명?|분류|주요내용\(제품명\)|특징|비율\(%\)|사업의내용\(요약\)|합병에관한사항|수익창출상품및제공형태|제공형태|내용|\[20\d\d년,?연결\]|[<>·])+",
+                r"(?:[가-힣][.]|\([가-힣]\)|[0-9]+[.])?(?:유형|부문|계정|주요상품명|국가|비중\(%\)|외부매출액|영업수익|영업이익|\(감가상각비\)|매출총계|판매경로별매출비중|판매경로|제품구분|적용분야|\[당사제품적용분야\]|설명|브랜드|사업구분|주요사업내용(?:등)?|매출액|매출총이익|총매출액|내부매출액|비고|주요제품및서비스|대상회사|대상품목별|제품명|제품설명|회사명?|분류|주요내용\(제품명\)|특징|비율\(%\)|사업의내용\(요약\)|합병에관한사항|수익창출상품및제공형태|제공형태|내용|\[20\d\d년,?연결\]|[<>·])+",
                 value,
             )
         )
@@ -205,8 +249,12 @@ def fetch_company(code, corp, key, financial, today, old):
         try:
             options = filing_choices(code, corp, key, today)
         except (Missing, RuntimeError, ValueError):
-            if not financial:
+            if not financial.get("rid"):
                 raise
+    if not options and key and corp and not financial.get("rid"):
+        if old.get("rid") and old.get("kind") != PROSPECTUS:
+            raise Missing("정기보고서 미확인 · 이전 자료 유지")
+        options.append((prospectus_id(code, corp, key, today), PROSPECTUS))
     via_history = not options
     recent = financial.get("rid", "")
     if re.fullmatch("[0-9]{14}", recent) and financial.get("q"):
@@ -301,7 +349,7 @@ def run(root, limit, today=None):
         code
         for code, old in records.items()
         if old.get("error")
-        and (old.get("parser") != 2 or old.get("attempt", "") < str(today))
+        and (old.get("parser") != PARSER_VERSION or old.get("attempt", "") < str(today))
     ]
     listed = {x["code"] for x in items}
     retry = sorted(
@@ -326,10 +374,16 @@ def run(root, limit, today=None):
             reason = str(exc)
         except Exception as exc:
             reason = "조회 오류 · " + type(exc).__name__
-        return dict(old, name=names[code], attempt=str(today), error=reason, parser=2)
+        return dict(
+            old,
+            name=names[code],
+            attempt=str(today),
+            error=reason,
+            parser=PARSER_VERSION,
+        )
 
     print(
-        f"정기보고서 조회 대상 {len(targets)}개사 · 이전 미확인 재시도 {len(retry)}개사 · 저장된 결과에서 이어서 실행",
+        f"사업 내용 조회 대상 {len(targets)}개사 · 이전 미확인 재시도 {len(retry)}개사 · 저장된 결과에서 이어서 실행",
         flush=True,
     )
     failed = 0
@@ -342,5 +396,5 @@ def run(root, limit, today=None):
             records[code] = item
             if i % 5 == 0 or i == len(targets):
                 put(folder / "index.json", records)
-                print(f"정기보고서 {i}/{len(targets)} · 미확인 {failed}", flush=True)
+                print(f"사업 내용 {i}/{len(targets)} · 미확인 {failed}", flush=True)
     return 2 if failed else 0
