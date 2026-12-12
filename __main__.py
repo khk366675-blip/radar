@@ -90,14 +90,14 @@ def menu():
     if data is None:
         return
     while True:
-        print("\nRADAR  0.6.0   |   수집 기록", data)
+        print("\nRADAR  0.6.1   |   수집 기록", data)
         print("1  일일 수집                 2  API 키 설정 및 확인")
         print("3  KIND PDF 포함 수집        4  최근 보고서 열기")
         print("5  저장된 키 삭제            6  탐색기에서 보고서 찾기")
         print("7  저장 위치 변경            8  EU 분기 통계 갱신")
         print("9  기존 자료로 보고서 재생성  10  저장한 공시의 공급계약 분석")
         print("11 전 종목 분기 실적 갱신     12  공급계약 기업 실적·현금흐름")
-        print("13 관세청 수출만 재시도       14 사업보고서 60개사 이어서 수집")
+        print("13 관세청 수출만 재시도       14 정기보고서 60개사 이어서 수집")
         print("0  종료")
         choice = input("> ").strip()
         report = data / "report.html"

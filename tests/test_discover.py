@@ -62,7 +62,100 @@ class TestBusiness(unittest.TestCase):
             ],
         }
         with patch.object(b.sources, "fetch", return_value=json.dumps(data).encode()):
-            self.assertEqual(b.annual_id(ITEM["code"], CORP, "X", TODAY), RID)
+            self.assertEqual(
+                b.filing_choices(ITEM["code"], CORP, "X", TODAY), [(RID, "사업보고서")]
+            )
+
+    def test_industry_headings_and_table_labels(self):
+        doc = DOC.replace("2. 주요", "2. (제조서비스업) 주요").replace(
+            "4. 매출", "4. [산업] 매출"
+        )
+        self.assertEqual(b.excerpts(doc), b.excerpts(DOC))
+        self.assertEqual(
+            b.meaningful(
+                ["사업구분 · 회사명 · 주요 사업내용 등", "제품 설명", "특수 측정 센서"]
+            ),
+            ["특수 측정 센서"],
+        )
+        alt = (
+            MAIN.replace("['text']", '["text"]')
+            .replace("II.", "Ⅱ")
+            .replace(' = "', " = '")
+            .replace('";', "';")
+        )
+        self.assertEqual(
+            b.business_url(alt, RID, CORP), b.business_url(MAIN, RID, CORP)
+        )
+
+    def test_interim_fallback(self):
+        rid = "20261114000001"
+        interim = dict(filing(rid), report_nm="분기보고서 (2026.09)")
+        half = dict(filing("20260814000001"), report_nm="반기보고서 (2026.06)")
+        page = MAIN.replace(RID, rid).replace("사업보고서", "분기보고서")
+        for annual in [True, False]:
+            entries = [half, interim] + ([filing()] if annual else [])
+            responses = [json.dumps({"status": "000", "list": entries}).encode()]
+            if annual:
+                responses.append(MAIN.replace("사업의 내용", "기타").encode())
+            responses.extend([page.encode(), DOC.encode()])
+            with patch.object(b.sources, "fetch", side_effect=responses):
+                item = b.fetch_company(ITEM["code"], CORP, "X", {}, TODAY, {})
+            self.assertEqual((item["kind"], item["rid"]), ("분기보고서", rid))
+            result = d.discovery(
+                [ITEM], {}, [], [], {ITEM["code"]: dict(item, name=ITEM["name"])}, {}
+            )[0]
+            self.assertEqual(result["document"], "분기보고서")
+            self.assertEqual(result["refs"], [["분기보고서 20261114", rid]])
+            self.assertFalse(result["tags"])
+
+    def test_identity_errors_do_not_trigger_fallback(self):
+        with (
+            patch.object(
+                b,
+                "filing_choices",
+                return_value=[(RID, "사업보고서"), ("20261114000001", "분기보고서")],
+            ),
+            patch.object(
+                b.sources, "fetch", return_value=MAIN.replace(CORP, "00000000").encode()
+            ) as fetch,
+        ):
+            with self.assertRaisesRegex(b.Missing, "법인코드 불일치"):
+                b.fetch_company(ITEM["code"], CORP, "X", {}, TODAY, {})
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_retry_reserves_room_for_new_issuers(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"DART_API_KEY": "X"}),
+            patch("time.sleep"),
+            redirect_stdout(StringIO()),
+        ):
+            root = Path(directory)
+            (root / "finance").mkdir()
+            (root / "business").mkdir()
+            stocks = [dict(ITEM, code=f"{i:06}") for i in range(12)]
+            b.put(root / "listed.json", dict(items=stocks))
+            b.put(
+                root / "finance" / "codes.json",
+                dict(mapping={x["code"]: CORP for x in stocks}),
+            )
+            failed = {
+                x["code"]: dict(name=x["name"], attempt=str(TODAY), error="미확인")
+                for x in stocks[:5]
+            }
+            b.put(root / "business" / "index.json", failed)
+            with patch.object(
+                b, "fetch_company", side_effect=b.Missing("아직 미확인")
+            ) as fetch:
+                self.assertEqual(b.run(root, 4, TODAY), 2)
+                batch = {call.args[0] for call in fetch.call_args_list}
+                self.assertEqual(len(batch), 4)
+                self.assertEqual(len(batch.intersection(failed)), 1)
+                fetch.reset_mock()
+                b.run(root, 4, TODAY)
+                self.assertTrue(
+                    batch.isdisjoint(call.args[0] for call in fetch.call_args_list)
+                )
 
     def test_scope(self):
         row = b.excerpts(DOC)

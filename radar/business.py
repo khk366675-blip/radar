@@ -1,4 +1,4 @@
-"""Build a resumable index of annual product and sales disclosures for all listings."""
+"""Build a resumable index of periodic product and sales disclosures for all listings."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
-def annual_id(code, corp, key, today):
+def filing_choices(code, corp, key, today):
     params = {
         "crtfc_key": key,
         "corp_code": corp,
@@ -38,19 +38,23 @@ def annual_id(code, corp, key, today):
     response = json.loads(sources.fetch(API + "list.json?" + urlencode(params)))
     if response.get("status") not in {"000", "013"}:
         raise Missing("정기공시 목록 오류")
-    choices = []
+    choices = {}
     for item in response.get("list") or []:
         if item.get("stock_code") != code or item.get("corp_code") != corp:
             continue
         match = re.fullmatch(
-            r"(?:\[[^\]]+\])*사업보고서\((20\d\d[.]\d\d)\)",
+            r"(?:\[[^\]]+\])*(사업보고서|반기보고서|분기보고서)\((20\d\d[.]\d\d)\)",
             re.sub(r"\s+", "", item.get("report_nm", "")),
         )
         if match and re.fullmatch("[0-9]{14}", item.get("rcept_no", "")):
-            choices.append((match[1], item["rcept_no"]))
+            key_type = "annual" if match[1] == "사업보고서" else "interim"
+            row = (match[2], item["rcept_no"], match[1])
+            choices[key_type] = max(choices.get(key_type, ()), row)
     if not choices:
-        raise Missing("사업보고서 미확인")
-    return max(choices)[1]
+        raise Missing("정기보고서 미확인")
+    return [
+        (choices[k][1], choices[k][2]) for k in ("annual", "interim") if k in choices
+    ]
 
 
 def history(page):
@@ -69,20 +73,25 @@ def history(page):
     return found[0]
 
 
-def business_url(page, rid, corp):
-    if not re.search(r"<title>[^<]*/[^/<]*사업보고서/", page):
-        raise Missing("사업보고서 유형 확인")
+def business_url(page, rid, corp, kind="사업보고서"):
+    if kind not in {"사업보고서", "분기보고서", "반기보고서"} or not re.search(
+        r"<title>[^<]*/[^/<]*" + kind + "/", page
+    ):
+        raise Missing("정기보고서 유형 확인")
     if corp and f"openCorpInfoNew('{corp}'" not in page:
         raise Missing("법인코드 불일치")
     fields = ("rcpNo", "dcmNo", "eleId", "offset", "length", "dtd")
-    for part in re.split(r"var\s+node1\s*=\s*\{\s*\}", page)[1:]:
-        values = dict(
-            re.findall(r"""node1\[['"](\w+)['"]\]\s*=\s*"([^"]*)""", part[:1000])
+    for part in re.split(r"""(?=node\d+\[["']text["']\]\s*=)""", page):
+        block = part[:2000]
+        node = re.match(r"(node[0-9]+)\[", block)
+        if not node:
+            continue
+        pairs = re.findall(
+            node[1] + r"""\[['"](\w+)['"]\]\s*=\s*['"]([^"']+)['"]""", block
         )
-        if re.sub(r"\s+", "", values.get("text", "")) not in {
-            "II.사업의내용",
-            "Ⅱ.사업의내용",
-        }:
+        values = dict(pairs)
+        title = re.sub(r"\s+", "", clean(values.get("text", "")))
+        if not re.fullmatch(r"(?:II|Ⅱ|2)[.]?사업의내용", title):
             continue
         if values.get("rcpNo") != rid or not all(
             re.fullmatch("[0-9]+", values.get(k, "")) for k in fields[:-1]
@@ -96,6 +105,20 @@ def business_url(page, rid, corp):
     raise Missing("사업의 내용 목차 미확인")
 
 
+def meaningful(lines):
+    # Suppress rows made up exclusively of labels, including cached v0.6.0 rows.
+    def is_header(line):
+        value = re.sub(r"\s+", "", line)
+        return bool(
+            re.fullmatch(
+                r"(?:[가-힣][.]|\([가-힣]\)|[0-9]+[.])?(?:설명|브랜드|사업구분|주요사업내용(?:등)?|매출액|매출총이익|총매출액|내부매출액|비고|주요제품및서비스|대상회사|대상품목별|제품명|제품설명|회사명?|분류|주요내용\(제품명\)|특징|비율\(%\)|사업의내용\(요약\)|합병에관한사항|수익창출상품및제공형태|제공형태|내용|\[20\d\d년,?연결\]|[<>·])+",
+                value,
+            )
+        )
+
+    return [line for line in lines if not is_header(line)]
+
+
 def excerpts(page):
     """Extract selected section evidence. Never search arbitrary mentions in notes."""
     heading = re.compile(
@@ -106,6 +129,7 @@ def excerpts(page):
     overview = []
     for i, m in enumerate(markers):
         title = re.sub(r"\s+", "", clean(m[1]))
+        title = re.sub(r"^([124][.])(?:\([^()]{1,30}\)|\[[^\]]{1,30}\])", r"\1", title)
         body = page[
             m.end() : markers[i + 1].start() if i + 1 < len(markers) else len(page)
         ]
@@ -159,7 +183,7 @@ def excerpts(page):
                 and not re.search("매입|주요고객|거래처|판매처|고객사|원재료", line)
             ):
                 lines.append(line[:200])
-        for line in dict.fromkeys(lines):
+        for line in meaningful(dict.fromkeys(lines)):
             if not re.search("[가-힣a-zA-Z]{2}", line.replace(" ", "")) or re.fullmatch(
                 r"(?:제품명|품목명|주요제품|실적|매출구분|전년동기|주요제품및서비스|매출실적|매출액|제품의내용|수주상황|판매경로|매출현황|사업내용|금액|구분|사업부|제품군|사업내용|품목|품명|제품별|항목|주요품목|제품및서비스|용도|판매유형|매출유형|설명|매출액및비율|제\d+기|[·])+",
                 line.replace(" ", ""),
@@ -169,40 +193,61 @@ def excerpts(page):
             if len(result[key]) >= 14:
                 break
     if not any(result.values()) and overview:
-        result["overview"] = overview
+        result["overview"] = meaningful(overview)
     if not any(result.values()):
         raise Missing("제품·매출 본문 미확인")
     return result
 
 
 def fetch_company(code, corp, key, financial, today, old):
-    rid = None
+    options = []
     if key and corp:
         try:
-            rid = annual_id(code, corp, key, today)
+            options = filing_choices(code, corp, key, today)
         except (Missing, RuntimeError, ValueError):
             if not financial:
                 raise
-    via_history = not rid
-    if not rid:
-        recent = financial.get("rid", "")
-        if not re.fullmatch("[0-9]{14}", recent):
-            raise Missing("법인코드 또는 정기보고서 필요")
-        rid = (
-            recent
-            if financial["q"].endswith("4")
-            else history(decode(sources.fetch(DART + recent)))
-        )
-    if old.get("rid") == rid:
-        return dict(old, via_history=via_history)
-    if old.get("rid") and rid < old["rid"] and via_history:
-        raise Missing("과거 보고서로 변경 보류")
-    main = decode(sources.fetch(DART + rid))
-    url = business_url(main, rid, corp)
-    data = excerpts(decode(sources.fetch(url)))
-    return dict(
-        data, rid=rid, via_history=via_history, url=url, checked=str(today), corp=corp
-    )
+    via_history = not options
+    recent = financial.get("rid", "")
+    if re.fullmatch("[0-9]{14}", recent) and financial.get("q"):
+        quarter = financial["q"][-1]
+        kind = {"4": "사업보고서", "2": "반기보고서"}.get(quarter, "분기보고서")
+        if not options and kind != "사업보고서":
+            try:
+                options.append(
+                    (history(decode(sources.fetch(DART + recent))), "사업보고서")
+                )
+            except (Missing, RuntimeError):
+                pass
+        if not any(
+            k == kind or (k != "사업보고서" and kind != "사업보고서")
+            for _, k in options
+        ):
+            options.append((recent, kind))
+    if not options:
+        raise Missing("법인코드 또는 정기보고서 필요")
+    for i, (rid, kind) in enumerate(options):
+        try:
+            if old.get("rid") == rid:
+                return dict(old, via_history=via_history, kind=kind)
+            if old.get("rid") and rid < old["rid"] and via_history:
+                raise Missing("과거 보고서로 변경 보류")
+            main = decode(sources.fetch(DART + rid))
+            url = business_url(main, rid, corp, kind)
+            data = excerpts(decode(sources.fetch(url)))
+            return dict(
+                data,
+                rid=rid,
+                kind=kind,
+                via_history=via_history,
+                url=url,
+                checked=str(today),
+                corp=corp,
+            )
+        except (Missing, RuntimeError) as exc:
+            if i + 1 == len(options) or str(exc) == "법인코드 불일치":
+                raise
+    raise Missing("정기보고서 미확인")
 
 
 def queue(items, records, today):
@@ -251,7 +296,21 @@ def run(root, limit, today=None):
     folder = root / "business"
     folder.mkdir(exist_ok=True)
     records = read(folder / "index.json")
-    targets = queue(items, records, today)[:limit]
+    # Reserve at most a quarter of the batch for retries while unseen issuers remain.
+    retry = [
+        code
+        for code, old in records.items()
+        if old.get("error")
+        and (old.get("parser") != 2 or old.get("attempt", "") < str(today))
+    ]
+    listed = {x["code"] for x in items}
+    retry = sorted(
+        listed.intersection(retry),
+        key=lambda code: (records[code].get("attempt", ""), code),
+    )[: max(1, limit // 4)]
+    targets = (
+        retry + [code for code in queue(items, records, today) if code not in retry]
+    )[:limit]
     names = {x["code"]: x["name"] for x in items}
 
     def worker(code):
@@ -267,10 +326,10 @@ def run(root, limit, today=None):
             reason = str(exc)
         except Exception as exc:
             reason = "조회 오류 · " + type(exc).__name__
-        return dict(old, name=names[code], attempt=str(today), error=reason)
+        return dict(old, name=names[code], attempt=str(today), error=reason, parser=2)
 
     print(
-        f"사업보고서 조회 대상 {len(targets)}개사 · 저장된 결과에서 이어서 실행",
+        f"정기보고서 조회 대상 {len(targets)}개사 · 이전 미확인 재시도 {len(retry)}개사 · 저장된 결과에서 이어서 실행",
         flush=True,
     )
     failed = 0
@@ -283,5 +342,5 @@ def run(root, limit, today=None):
             records[code] = item
             if i % 5 == 0 or i == len(targets):
                 put(folder / "index.json", records)
-                print(f"사업보고서 {i}/{len(targets)} · 미확인 {failed}", flush=True)
+                print(f"정기보고서 {i}/{len(targets)} · 미확인 {failed}", flush=True)
     return 2 if failed else 0

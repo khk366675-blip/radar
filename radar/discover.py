@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from html import escape
 from statistics import median
 
-from .business import read
+from .business import meaningful, read
 from .contracts import summarize
 from .financials import DART
 
@@ -50,7 +50,12 @@ def discovery(items, market, dart, details, index, trade):
             tags.append("시설투자")
             refs.append(["투자 공시", investment[code]["uid"]])
         if annual.get("rid"):
-            refs.append(["사업보고서 " + annual["rid"][:8], annual["rid"]])
+            refs.append(
+                [
+                    annual.get("kind", "사업보고서") + " " + annual["rid"][:8],
+                    annual["rid"],
+                ]
+            )
         records.append(
             dict(
                 name=stock["name"],
@@ -58,11 +63,12 @@ def discovery(items, market, dart, details, index, trade):
                 market=stock["market"],
                 industry=stock.get("industry") or "업종 미확인",
                 kind=stock.get("products", ""),
-                overview=annual.get("overview", []),
+                overview=meaningful(annual.get("overview", [])),
                 via_history=annual.get("via_history", False),
-                products=annual.get("products", []),
-                sales=annual.get("sales", []),
+                products=meaningful(annual.get("products", [])),
+                sales=meaningful(annual.get("sales", [])),
                 status=annual.get("error", ""),
+                document=annual.get("kind", "사업보고서") if annual.get("rid") else "",
                 trade=sorted(trade.get(code, [])),
                 tags=tags,
                 refs=refs,
@@ -143,7 +149,10 @@ def panel(root, trade, dart, details):
     rows = discovery(listed["items"], market, dart, details, index, trade)
     active = [x for x in rows if x["tags"]]
     outside = sum(not r["trade"] for r in active)
-    loaded = sum(bool(x["products"] or x["sales"] or x["overview"]) for x in rows)
+    evidence = [x for x in rows if x["products"] or x["sales"] or x["overview"]]
+    loaded = len(evidence)
+    interim = sum(r["document"] in {"분기보고서", "반기보고서"} for r in evidence)
+    unseen = sum(not r["document"] and not r["status"] for r in rows)
     errors = sum(bool(x["status"]) for x in rows)
     scope = sum(x["growth"] is not None for x in rows)
     payload = (
@@ -158,16 +167,18 @@ def panel(root, trade, dart, details):
 <section id="discover">
 <h2>전 종목 발굴</h2>
 <p>상장 목록 {escape(listed["date"])} · {escape(market.get("period", "실적 수집 전"))} 실적 비교 {scope:,}곳 · 최근 공시는 상단 조회 기간 기준</p>
-<div class="d-metrics"><div>전체 상장사<b>{len(rows):,}</b></div><div>실적 또는 공시 단서<b>{len(active):,}</b></div><div>그중 품목 후보 밖<b>{outside:,}</b></div><div>사업보고서 발췌<b>{loaded:,}</b></div></div>
+<div class="d-metrics"><div>전체 상장사<b>{len(rows):,}</b></div><div>실적 또는 공시 단서<b>{len(active):,}</b></div><div>그중 품목 후보 밖<b>{outside:,}</b></div><div>정기보고서 발췌<b>{loaded:,}</b></div></div>
+<p>사업보고서 {loaded - interim:,}곳 · 분기·반기 보완 {interim:,}곳 · 미조회 {unseen:,}곳 · 최근 조회 오류 {errors:,}곳</p>
+<button type="button" class="d-both" hidden>실적과 공시 동시 · 기존 품목 후보 밖</button>
 <details><summary>발굴 기준과 자료 범위</summary>
 <p>종목코드로 전 상장사를 합쳤다. 분기 실적이 없거나 관세청·EU 품목과 연결되지 않아도 검색할 수 있다. 품목 후보는 아래 ‘품목으로 찾은 회사’의 KIND 문구 일치 기준이다. 이 정보는 순서에 영향을 주지 않는다.</p>
 <p>전년 동기 대비 영업적자에서 흑자로 바뀌면 흑자 전환이다. 양쪽 모두 흑자일 때 매출 증가율 10% 이상, 영업이익률 상승 2%p 이상이면 동반 개선이다. 성장 가속은 영업흑자이고 매출과 이익률이 전년 동기보다 상승하며 매출 증가율이 직전 분기의 전년 동기 대비 증가율보다 10%p 이상 높아진 경우다.</p>
 <p>공급계약은 아래 계약 분석의 비교 가능 건, 시설투자는 정정·철회 표시가 없는 신규시설투자 공시 제목 기준이다. 변경·해지와 실제 매출은 원문에서 별도 확인한다. 실적과 공시가 겹치는 회사, 조건 수, 영업이익 증가액 순으로 업종 내 정렬 후 업종별로 한 곳씩 번갈아 보여준다. 투자 가치 순위가 아니다.</p>
-<p>14번은 처음부터 전 종목을 대상으로 한 번에 60개사씩 사업보고서를 확인한다. 첫 실행 후 일일 수집도 20곳씩 이어 간다. 현재 조회 미확인 {errors:,}곳. 주요 제품과 매출 절의 일부 문구를 검색한다. 두 절을 확인하지 못하면 사업 개요로 대체한다. 정기보고서 이력에서 가져온 자료는 이후 정정 여부를 확인해야 한다. 고객사, 적용처, 유통, 과거 제품이 섞일 수 있다. 개별 수출이나 신제품 출시를 뜻하지 않는다.</p></details>
+<p>14번은 처음부터 전 종목을 대상으로 한 번에 60개사씩 사업보고서를 우선 확인하고, 필요하면 분기·반기보고서로 보완한다. 첫 실행 후 일일 수집도 20곳씩 이어 간다. 주요 제품과 매출 절의 일부 문구를 검색한다. 두 절을 확인하지 못하면 사업 개요로 대체한다. 정기보고서 이력에서 가져온 자료는 이후 정정 여부를 확인해야 한다. 고객사, 적용처, 유통, 과거 제품이 섞일 수 있다. 개별 수출이나 신제품 출시를 뜻하지 않는다.</p></details>
 {sector_html(rows)}
 <div class="d-fields">
 <input type="search" aria-label="전 종목 검색" placeholder="회사·코드·업종·제품·계약 검색">
-<select aria-label="발굴 조건"><option>전체 상장사</option><option>단서 있음</option><option>실적과 공시 동시</option><option>성장 가속</option><option>업종 확산 기준 충족</option><option>흑자 전환</option><option>동반 개선</option><option>공급계약</option><option>시설투자</option><option>실적 미비교</option><option>사업보고서 발췌</option><option>사업보고서 오류</option></select>
+<select aria-label="발굴 조건"><option>전체 상장사</option><option>단서 있음</option><option>실적과 공시 동시</option><option>성장 가속</option><option>업종 확산 기준 충족</option><option>흑자 전환</option><option>동반 개선</option><option>공급계약</option><option>시설투자</option><option>실적 미비교</option><option>정기보고서 발췌</option><option>분기·반기 보완</option><option>정기보고서 오류</option></select>
 <select aria-label="품목 범위"><option>품목 무관</option><option>기존 품목 후보 밖</option><option>기존 품목 후보</option></select>
 <select aria-label="업종 선택"><option value="">모든 업종</option></select>
 <button type="button">초기화</button></div>
@@ -203,17 +214,19 @@ const input=pick('input'),body=pick('.d-results tbody'),[reset,back,next]=box.qu
 const norm=s=>s.toLowerCase().replace(/\\s+/g,'');
 for(const i of [...new Set(data.map(r=>r.industry))].sort((a,b)=>a.localeCompare(b,'ko'))) sector.add(new Option(i,i));
 for(const r of data)r.search=norm([r.name,r.code,r.industry,r.kind,r.subject,...r.products,...r.sales,...r.overview,...r.trade].join('|'));
+const both=r=>r.tags.some(s=>['공급계약','시설투자'].includes(s)) && r.tags.some(s=>!['공급계약','시설투자'].includes(s));
 function match(r){
  if(trade.selectedIndex===1 && r.trade.length || trade.selectedIndex===2 && !r.trade.length)return false;
  if(sector.value && sector.value!==r.industry)return false;
  switch(signal.value){
  case '전체 상장사':return true;
  case '단서 있음':return !!r.tags.length;
- case '실적과 공시 동시':return r.tags.some(s=>['공급계약','시설투자'].includes(s)) && r.tags.some(s=>!['공급계약','시설투자'].includes(s));
+ case '실적과 공시 동시':return both(r);
  case '업종 확산 기준 충족':return r.broad;
  case '실적 미비교':return r.growth===null;
- case '사업보고서 발췌':return r.products.length+r.sales.length+r.overview.length>0;
- case '사업보고서 오류':return !!r.status;
+ case '정기보고서 발췌':return r.products.length+r.sales.length+r.overview.length>0;
+ case '분기·반기 보완':return ['분기보고서','반기보고서'].includes(r.document);
+ case '정기보고서 오류':return !!r.status;
  default:return r.tags.includes(signal.value);
  }}
 function add(el,tag,txt){const a=document.createElement(tag);a.textContent=txt;el.append(a);return a}
@@ -242,6 +255,7 @@ function paint(){
   }
   if(r.risks.length)add(c,'small',r.risks.join(' · '));
   if(r.kind)add(d,'span','KIND · '+r.kind);
+  if(r.document && r.document!=='사업보고서')add(d,'small',r.document+'로 보완');
   if(r.via_history)add(d,'small','정기보고서 이력 기준');
   if(r.status)add(d,'small',r.status+(r.products.length+r.sales.length+r.overview.length?' · 이전 발췌':''));
   if(r.products.length+r.sales.length+r.overview.length){
@@ -252,6 +266,13 @@ function paint(){
   }
  }}
 function update(){page=0;paint()}
+const quick=pick('.d-both');
+quick.textContent+=' '+data.filter(r=>!r.trade.length && both(r)).length+'곳 보기';
+quick.hidden=false;
+quick.onclick=()=>{
+ input.value='';sector.value='';trade.selectedIndex=1;signal.value='실적과 공시 동시';
+ update();pick('.d-fields').scrollIntoView({block:'start'});
+};
 input.oninput=signal.onchange=sector.onchange=trade.onchange=update;
 reset.onclick=()=>{input.value='';signal.selectedIndex=trade.selectedIndex=sector.selectedIndex=0;update()};
 for(const btn of box.querySelectorAll('.breadth button'))btn.onclick=()=>{
