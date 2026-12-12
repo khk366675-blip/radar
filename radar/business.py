@@ -149,6 +149,52 @@ def business_url(page, rid, corp, kind="사업보고서"):
     raise Missing("사업의 내용 목차 미확인")
 
 
+def linked_annual(page, rid):
+    """Follow the DART family menu only for a selected attachment of this receipt."""
+
+    def menu(name):
+        m = re.search(
+            r"""<select\b[^>]*\bid=["']""" + name + r"""["'][^>]*>(.*?)</select>""",
+            page,
+            re.S | re.I,
+        )
+        return re.findall(r"<option\b([^>]*)>", m[1], re.I) if m else []
+
+    # Do not follow historical versions of a normal report or unrelated links.
+    if not any(
+        re.search(r"\bselected\b", opt, re.I)
+        and re.search(rf"""\bvalue=["']rcpNo={rid}&(?:amp;)?dcmNo=\d+["']""", opt)
+        for opt in menu("att")
+    ):
+        return None
+    choices = []
+    for opt in menu("family"):
+        if re.search(r"\bselected\b", opt, re.I):
+            return None
+        match = re.search(r"""\bvalue=["']rcpNo=([0-9]{14})["']""", opt)
+        if match and re.search(r"""\btitle=["'](?:\[정정\])?사업보고서["']""", opt):
+            choices.append(match[1])
+    return max(choices) if choices and max(choices) < rid else None
+
+
+def report_source(rid, corp, kind="사업보고서"):
+    main = decode(sources.fetch(DART + rid))
+    try:
+        return rid, business_url(main, rid, corp, kind)
+    except Missing as exc:
+        if (
+            kind != "사업보고서"
+            or str(exc) != "사업의 내용 목차 미확인"
+            or not re.fullmatch("[0-9]{8}", corp)
+        ):
+            raise
+        parent = linked_annual(main, rid)
+        if not parent:
+            raise
+    page = decode(sources.fetch(DART + parent))
+    return parent, business_url(page, parent, corp, kind)
+
+
 def meaningful(lines):
     # Suppress rows made up exclusively of labels, including cached v0.6.0 rows.
     def is_header(line):
@@ -276,16 +322,16 @@ def fetch_company(code, corp, key, financial, today, old):
         raise Missing("법인코드 또는 정기보고서 필요")
     for i, (rid, kind) in enumerate(options):
         try:
-            if old.get("rid") == rid:
+            if old.get("listed_rid", old.get("rid")) == rid:
                 return dict(old, via_history=via_history, kind=kind)
             if old.get("rid") and rid < old["rid"] and via_history:
                 raise Missing("과거 보고서로 변경 보류")
-            main = decode(sources.fetch(DART + rid))
-            url = business_url(main, rid, corp, kind)
+            body_id, url = report_source(rid, corp, kind)
             data = excerpts(decode(sources.fetch(url)))
             return dict(
                 data,
-                rid=rid,
+                rid=body_id,
+                listed_rid=rid,
                 kind=kind,
                 via_history=via_history,
                 url=url,

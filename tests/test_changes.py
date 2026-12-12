@@ -205,3 +205,116 @@ class TestChanges(unittest.TestCase):
                 )
                 c.put(index, {CODE: dict(name=name, corp=CORP, rid="20261002000987")})
                 self.assertFalse(c.snapshot(root)[2])
+
+
+class TestRecovery(unittest.TestCase):
+    def test_attachment_uses_related_annual_only(self):
+        parent = "20260311000999"
+        page = f"""<title>기업/사업보고서/2026.03.31</title>openCorpInfoNew('{CORP}', ...)
+        <select id="family"><option value="rcpNo={OLD}" title="사업보고서"></option>
+        <option value="rcpNo={parent}" title="사업보고서"></option></select>
+        <select id="att"><option value="rcpNo={RID}&amp;dcmNo=2345" selected>정정</option></select>"""
+        with patch.object(
+            c.b.sources, "fetch", side_effect=[page.encode(), main(parent)]
+        ) as get:
+            body, url = c.b.report_source(RID, CORP)
+            self.assertEqual(body, parent)
+            self.assertIn("rcpNo=" + parent, url)
+            self.assertEqual(get.call_args.args[0], c.b.DART + parent)
+        with patch.object(
+            c.b.sources,
+            "fetch",
+            side_effect=[
+                page.encode(),
+                main(parent).replace(CORP.encode(), b"99999999"),
+            ],
+        ):
+            with self.assertRaisesRegex(c.b.Missing, "법인코드 불일치"):
+                c.b.report_source(RID, CORP)
+        for invalid in [
+            page.replace("selected", ""),
+            page.replace(RID, "20260330000001"),
+            page.replace('id="family"', 'id="history"'),
+            page.replace('title="사업보고서"', 'selected title="사업보고서"'),
+        ]:
+            self.assertIsNone(c.b.linked_annual(invalid, RID))
+
+    def test_timeout_retry_and_redaction(self):
+        with patch.object(c.time, "sleep") as wait:
+            with patch.object(
+                c.b.sources, "fetch", side_effect=[RuntimeError("HTTP 503"), b"ok"]
+            ) as get:
+                self.assertEqual(c.request_stage("목록", get, "PRIVATE"), b"ok")
+                wait.assert_called_once()
+            with patch.object(
+                c.b.sources, "fetch", side_effect=RuntimeError("PRIVATE")
+            ) as get:
+                with self.assertRaisesRegex(c.b.Missing, "목록 · 연결 오류") as ex:
+                    c.request_stage("목록", get, "PRIVATE")
+                self.assertNotIn("PRIVATE", str(ex.exception))
+                get.assert_called_once()
+
+    def test_multilevel_product_and_stage(self):
+        page_rows = [
+            ["단위 백만원"] * 4,
+            ["품목", "품목", "매출액", "비율"],
+            ["제품", "일회용", "40", "40%"],
+            ["제품", "장기용", "60", "60%"],
+        ]
+        self.assertEqual(
+            c.product_table(page_rows, "2025")[1]["제품일회용"]["value"], 40
+        )
+        dated = [
+            ["구분", "2025년", "2025년"],
+            ["구분", "제25기", "제25기"],
+            ["구분", "매출액", "비율"],
+            ["식품", "100", "100%"],
+        ]
+        self.assertEqual(c.product_table(dated, "2025")[1]["식품"]["value"], 100)
+        self.assertIsNone(
+            c.product_table(
+                [
+                    ["구분", "주요 사업 내용", "2025년", "2025년"],
+                    ["구분", "주요 사업 내용", "매출액", "비율"],
+                    ["(주)법인", "관리", "100", "100%"],
+                ],
+                "2025",
+            )
+        )
+        t = table(("유제품", "100%")).replace(
+            "<table>", "주요 제품의 가격변동 추이<table>"
+        )
+        self.assertFalse(list(c.tables(t, "2025")))
+
+    def test_old_failures_and_unseen_share_budget(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict(os.environ, {"DART_API_KEY": "PRIVATE"}),
+            patch.object(c.time, "sleep"),
+            redirect_stdout(StringIO()),
+        ):
+            root = Path(folder)
+            directory = root / "business"
+            directory.mkdir()
+            stocks = [dict(code=f"{n:06}", name="업체" + str(n)) for n in range(10)]
+            c.put(root / "listed.json", dict(items=stocks))
+            c.put(
+                directory / "index.json",
+                {r["code"]: dict(name=r["name"], rid=RID, corp=CORP) for r in stocks},
+            )
+            active = c.eligible(root)
+            failures = {
+                code: dict(meta, attempt=str(TODAY), error="조회 오류")
+                for code, meta in list(active.items())[:2]
+            }
+            c.put(directory / "changes.json", failures)
+            with patch.object(c, "pair", side_effect=RuntimeError("PRIVATE")) as pair:
+                self.assertEqual(c.run(root, 4, TODAY), 2)
+                first = {call.args[0] for call in pair.call_args_list}
+                self.assertEqual(len(first.intersection(failures)), 1)
+                pair.reset_mock()
+                c.run(root, 4, TODAY)
+                self.assertTrue(
+                    first.isdisjoint({call.args[0] for call in pair.call_args_list})
+                )
+            self.assertNotIn("PRIVATE", (directory / "changes.json").read_text())

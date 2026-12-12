@@ -18,6 +18,7 @@ from .contracts import clean, decode
 from .customs import put
 
 SCHEMA = 1
+RETRY_VERSION = 1
 THRESHOLD = 3
 LABEL = re.compile(
     r"(?:주요)?(?:품목명?|제품(?:군|명|및서비스)?|상품명?|서비스명?|생산품목|제품구분|제품종류|제품및상품)"
@@ -101,7 +102,8 @@ def columns(rows, year):
     if not labels and "구분" in head and second:
         labels = [j for j, h in enumerate(head) if h == "구분"]
     elif labels:
-        labels = labels[:1]
+        # Keep each level under a single merged product heading.
+        labels = [i for i in labels if head[i] == head[labels[0]]]
     if not labels:
         return None
     years = [YEAR.search(v) for v in top]
@@ -127,10 +129,27 @@ def columns(rows, year):
 def product_table(rows, year):
     if len(rows) < 2:
         return
+    # A unit caption can be inside the same table. A fiscal term can
+    # also occupy a separate row between the years and metric names.
+    if len(rows) > 2 and len(set(rows[0])) == 1 and "단위" in rows[0][0]:
+        rows = rows[1:]
+    if (
+        len(rows) > 3
+        and len(rows[1]) == len(rows[0])
+        and any(YEAR.search(v) for v in rows[0])
+    ):
+        if any(re.fullmatch("제[0-9]+기", norm(v)) for v in rows[1]) and any(
+            RATIO.fullmatch(norm(v)) for v in rows[2]
+        ):
+            rows = [rows[0], *rows[2:]]
     spec = columns(rows, year)
     if not spec:
         return
     labels, share, start = spec
+    if any("주요사업내용" in norm(v) for v in rows[0]) and all(
+        norm(rows[0][j]) == "구분" for j in labels
+    ):
+        return  # Company or segment classifications cannot establish a new product.
     prior_share = None
     if share and any(YEAR.search(v) for v in rows[0]):
         prev = columns(rows, str(int(year) - 1))
@@ -200,6 +219,8 @@ def tables(page, year):
         ):
             context = (context + " " + clean(part[end : match.start()])).strip()[-90:]
             end = match.end()
+            if re.search(r"(?:가격|단가)(?:의)?변동(?:추이|현황)", norm(context[-38:])):
+                continue
             rows = grid(match[0])
             if not rows or re.search(
                 "가격|단가|생산능력|점유율|시장규모|원재료|매입", norm("".join(rows[0]))
@@ -259,6 +280,7 @@ def compare(before, after, year):
                 )
         elif (
             len(k) >= 3
+            and not re.search(r"㈜|\(주\)|주식회사", cur["label"])
             and not cur["restated"]
             and k not in prev_text
             and not any(
@@ -325,13 +347,37 @@ def pair(code, corp, key, today):
     )
 
 
-def load_report(rid, corp):
-    main = decode(b.sources.fetch(b.DART + rid))
-    url = b.business_url(main, rid, corp)
-    page = decode(b.sources.fetch(url))
+def request_stage(stage, fn, *args):
+    """Only report safe transport categories. Exception strings may include keys."""
+    for attempt in range(2):
+        try:
+            return fn(*args)
+        except RuntimeError as exc:
+            message = str(exc)
+            if not re.fullmatch(r"HTTP [0-9]{3}|연결 실패 또는 시간 초과", message):
+                message = "연결 오류"
+            if attempt == 0 and message in {
+                "HTTP 500",
+                "HTTP 502",
+                "HTTP 503",
+                "HTTP 504",
+                "연결 실패 또는 시간 초과",
+            }:
+                time.sleep(2)
+                continue
+            raise b.Missing(stage + " · " + message) from None
+        except b.Missing as exc:
+            raise b.Missing(stage + " · " + str(exc)) from None
+        except (ValueError, OSError):
+            raise b.Missing(stage + " · 응답 확인 필요") from None
+
+
+def load_report(rid, corp, period):
+    body_id, url = request_stage(period + " 목차", b.report_source, rid, corp)
+    page = decode(request_stage(period + " 본문", b.sources.fetch, url))
     if not HEADING.search(page):
-        raise b.Missing("본문 수신 재확인")
-    return page
+        raise b.Missing(period + " 본문 수신 재확인")
+    return body_id, page
 
 
 def eligible(root):
@@ -387,23 +433,63 @@ def run(root, limit, today=None):
             code.encode()
         ).hexdigest()
 
-    targets = sorted(filter(due, ready), key=order)[:limit]
+    # Retry old failures promptly without starving unvisited issuers.
+    retry = sorted(
+        (
+            code
+            for code, row in active.items()
+            if row.get("error")
+            and (row.get("retry_version") != RETRY_VERSION or due(code))
+        ),
+        key=order,
+    )[: max(1, limit // 4)]
+    # Give changed table parsing rules a bounded chance to revisit past skips.
+    recheck = sorted(
+        (
+            code
+            for code, row in active.items()
+            if not row.get("error")
+            and row.get("skip")
+            in {
+                "품목 표 미확인",
+                "비교할 표 구분 불가",
+                "품목 분류 변경·공통 항목 부족",
+            }
+            and row.get("retry_version") != RETRY_VERSION
+        ),
+        key=order,
+    )
+    retry += recheck[: max(0, limit // 4 - len(retry))]
+    targets = (
+        retry
+        + sorted((code for code in ready if code not in retry and due(code)), key=order)
+    )[:limit]
     print(
-        f"사업보고서 전년 비교 {len(targets)}곳 · 수집된 기업 {len(ready)}곳 · 14번 기록은 유지됩니다.",
+        f"사업보고서 전년 비교 {len(targets)}곳 · 우선 재시도 {len(retry)}곳 · 수집된 기업 {len(ready)}곳 · 14번 기록은 유지됩니다.",
         flush=True,
     )
 
     def worker(code):
         time.sleep(0.35)
         old = active.get(code, {})
-        meta = dict(ready[code], attempt=str(today))
+        meta = dict(ready[code], attempt=str(today), retry_version=RETRY_VERSION)
         try:
-            filings = pair(code, meta["corp"], key, today)
+            filings = request_stage("목록", pair, code, meta["corp"], key, today)
             meta.update(filings)
-            if old.get("checked") and all(old.get(k) == v for k, v in filings.items()):
-                return dict(old, attempt=str(today), checked=str(today), error="")
-            before = load_report(meta["prev_rid"], meta["corp"])
-            after = load_report(meta["rid"], meta["corp"])
+            if (
+                old.get("checked")
+                and old.get("retry_version") == RETRY_VERSION
+                and all(old.get(k) == v for k, v in filings.items())
+            ):
+                return dict(
+                    old, attempt=str(today), checked=str(today), error="", failed={}
+                )
+            meta["prev_body_rid"], before = load_report(
+                meta["prev_rid"], meta["corp"], meta["prev_period"]
+            )
+            meta["body_rid"], after = load_report(
+                meta["rid"], meta["corp"], meta["period"]
+            )
             return dict(
                 meta, checked=str(today), **compare(before, after, meta["period"][:4])
             )
@@ -413,7 +499,26 @@ def run(root, limit, today=None):
             reason = str(exc)
         except Exception as exc:
             reason = "조회 오류 · " + type(exc).__name__
-        return dict(old or ready[code], attempt=str(today), error=reason)
+        # Preserve last good data and store failed receipt IDs separately.
+        failed = {
+            k: meta[k]
+            for k in (
+                "rid",
+                "prev_rid",
+                "period",
+                "prev_period",
+                "body_rid",
+                "prev_body_rid",
+            )
+            if k in meta
+        }
+        return dict(
+            old or ready[code],
+            attempt=str(today),
+            error=reason,
+            retry_version=RETRY_VERSION,
+            failed=failed,
+        )
 
     errors = skipped = found = 0
     with ThreadPoolExecutor(max_workers=3) as pool:
