@@ -3,7 +3,7 @@ import sys
 from argparse import ArgumentParser
 from pathlib import Path
 
-from . import business, contracts, customs, financials, keys
+from . import business, changes, contracts, customs, financials, keys
 from .collect import collect
 from .report import report
 from .trade import load, screen
@@ -24,6 +24,7 @@ def main():
             "focus",
             "customs",
             "business",
+            "changes",
         ],
     )
     p.add_argument("--data", type=Path, default=Path("data"))
@@ -101,6 +102,20 @@ def main():
                 rc = 2
         except Exception as ex:
             print("사업 내용 수집 중단 · 이전 결과 유지", type(ex).__name__)
+            rc = 2
+    if args.mode == "changes" or (
+        args.mode in ("daily", "keys") and (root / "business" / "changes.json").exists()
+    ):
+        if args.mode == "changes":
+            keys.configure(False)
+        try:
+            status = changes.run(root, args.limit if args.mode == "changes" else 20)
+            if status == 1 and args.mode == "changes":
+                return 1
+            if status:
+                rc = 2
+        except Exception as ex:
+            print("연간 비교 중단 · 14번 자료 유지", type(ex).__name__)
             rc = 2
     if args.mode in {"market", "focus"}:
         if args.mode == "market":

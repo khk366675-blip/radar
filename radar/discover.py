@@ -140,13 +140,15 @@ def sector_html(rows):
     )
 
 
-def panel(root, trade, dart, details):
+def panel(root, trade, dart, details, signals=None):
     listed = read(root / "listed.json")
     if not listed.get("items"):
         return '<section id="discover"><h2>전 종목 발굴</h2>1번으로 상장사 목록을 수집하세요.</section>'
     market = read(root / "market.json")
     index = read(root / "business" / "index.json")
     rows = discovery(listed["items"], market, dart, details, index, trade)
+    if signals is not None and market.get("rows"):
+        signals.update({x["code"]: x["tags"] for x in rows})
     active = [x for x in rows if x["tags"]]
     outside = sum(not r["trade"] for r in active)
     evidence = [x for x in rows if x["products"] or x["sales"] or x["overview"]]
