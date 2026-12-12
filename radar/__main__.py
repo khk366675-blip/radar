@@ -1,0 +1,88 @@
+import json
+import sys
+from argparse import ArgumentParser
+from pathlib import Path
+
+from . import customs, keys
+from .collect import collect
+from .report import report
+from .trade import load, screen
+
+
+def main():
+    p = ArgumentParser(description="Radar · 국내 상장사 리서치")
+    p.add_argument("mode", choices=["daily", "trade", "report", "keys", "forget"])
+    p.add_argument("--data", type=Path, default=Path("data"))
+    p.add_argument("--days", type=int, default=7)
+    p.add_argument(
+        "--ask-key", action="store_true", help="키 입력 및 연결 확인 후 수집"
+    )
+    p.add_argument("--refresh-customs", action="store_true", help="관세청 캐시 갱신")
+    p.add_argument("--pdf", action="store_true", help="KIND PDF 다운로드 및 중복 검사")
+    p.add_argument("--quarter", help="예: 2026Q3")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--offline", action="store_true")
+    group.add_argument("--refresh", action="store_true")
+    args = p.parse_args()
+    if not 1 <= args.days <= 31:
+        p.error("--days 범위는 1~31")
+    if args.mode != "trade" and (args.offline or args.refresh or args.quarter):
+        p.error("분기 옵션은 trade 전용")
+    root = args.data
+    rc = 0
+    if args.mode == "forget":
+        keys.delete_saved()
+        return 0
+    if args.mode in ("daily", "keys"):
+        try:
+            portal = keys.configure(args.ask_key or args.mode == "keys")
+            if (
+                args.mode == "keys"
+                and input("지금 일일 수집을 시작할까요? [y/N] ").strip().lower() != "y"
+            ):
+                return 0
+        except (KeyboardInterrupt, EOFError, RuntimeError, Warning):
+            print("\n입력을 중단했습니다. 일반 터미널에서 실행하세요.")
+            return 1
+        if portal:
+            try:
+                summary = customs.run(root, portal, refresh=args.refresh_customs)
+                print(
+                    "관세청 비교",
+                    len(summary["rows"]),
+                    "조회 누락",
+                    len(summary["errors"]),
+                )
+                if summary["errors"]:
+                    rc = 2
+            except Exception:
+                print("관세청 수집 중단 · 기존 데이터와 저장 위치를 확인하세요.")
+                rc = 2
+        else:
+            print("공공데이터포털 키 미설정 · 관세청 수집 생략")
+        stats = collect(root, args.days, args.pdf)
+        if any(v[0].startswith("오류") for v in stats.values()):
+            rc = 2
+    if args.mode == "trade":
+        if not args.quarter:
+            p.error("--quarter 필요")
+        t = screen(
+            load(root / "trade", args.quarter, args.offline, args.refresh),
+            int(args.quarter[:4]),
+        )
+        t["period"] = args.quarter
+        (root / "trade.json").write_text(
+            json.dumps(t, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print("비교 품목", t["compared"], "후보", len(t["candidates"]))
+    report(root, args.days)
+    print((root / "report.html").resolve())
+    if args.mode == "keys" and sys.platform == "win32":
+        import os
+
+        os.startfile(str((root / "report.html").resolve()))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
