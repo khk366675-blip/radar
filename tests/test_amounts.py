@@ -149,6 +149,61 @@ class AmountTests(unittest.TestCase):
         self.assertEqual(r["sales"][0]["growth"], -10)
         self.assertTrue(r["measured"])
 
+    def test_period_ranges_and_sales_type(self):
+        def form(year, end="12.31"):
+            return page("""
+            <tr><td>매출 유형</td><td>품목</td><td>매출액</td><td>매출비중</td></tr>
+            <tr><td>제품</td><td>기계장치</td><td>10</td><td>100%</td></tr>
+            <tr><td>합계</td><td></td><td>10</td><td>100%</td></tr>
+            """).replace("<table>", f"연결 [{year}.01.01 ~ {year}.{end}] (단위: 원)<table>")
+        r = c.compare(form(2024), form(2025), 2025)
+        self.assertEqual(r["sales"][0]["direction"], "정체")
+        for month, end in [(12, "09.30"), (6, "12.31")]:
+            r = c.compare(form(2024), form(2025, end), 2025, month)
+            self.assertIn("기간", r["sales"][0]["reason"])
+        r = c.compare(self.old, self.new.replace("<table>", "가격대 10 ~ 30% <table>"), 2025)
+        self.assertNotEqual(r["target"]["sales"]["reason"], "연간 기간 미확인")
+
+    def test_combined_without_total_percentage(self):
+        def form(year, other=60, total="100"):
+            return page(f"""
+            <tr><td>품목</td><td>{year}년 매출액(비율)</td></tr>
+            <tr><td>솔루션</td><td>40(40%)</td></tr>
+            <tr><td>기타</td><td>60({other}%)</td></tr>
+            <tr><td>매출 합계</td><td>{total}</td></tr>
+            """).replace("<table>", "(단위: 천원)<table>").replace(
+                "</table>", "</table>(*) 연결재무제표 기준입니다. (1) 제품 설명"
+            )
+        r = c.compare(form(2024), form(2025), 2025)
+        self.assertEqual(r["sales"][0]["after"], 40000)
+        self.assertEqual(r["target"]["sales"]["scope"], "연결")
+        for invalid in (form(2025, 55), form(2025, total="90"), form(2025, total="100(95%)")):
+            self.assertIn("reason", c.compare(form(2024), invalid, 2025)["sales"][0])
+
+    def test_recognition_notes_and_existing_cache(self):
+        old = self.old.replace("</table>", "</table>주) 유상사급 상계처리 전 기준")
+        r = c.compare(old, self.new, 2025)
+        self.assertIn("주석", r["sales"][0]["reason"])
+        self.assertTrue(r["measured"])
+        self.assertFalse(c.needs_sales_review(r))
+        self.assertTrue(c.needs_sales_review(dict(r, sales_version=1)))
+        plain = dict(c.compare(self.old, self.new, 2025), sales_version=1)
+        self.assertFalse(c.needs_sales_review(plain))
+        self.assertTrue(c.needs_sales_review({}))
+
+    def test_panel_splits_dates_without_counting_old_errors_as_new(self):
+        rows = {
+            "001001": dict(error="연결 실패", name="이전", attempt="2026-12-12"),
+            "001002": dict(error="연결 실패", name="신규", attempt="2026-12-13"),
+            "001003": dict(skip="보류", name="보류", attempt="2026-12-13"),
+        }
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            change_view, "snapshot", return_value=(rows, rows, rows)
+        ):
+            out = change_view.panel(Path(folder))
+            self.assertIn("이날 시도한 2곳 중 오류 1곳", out)
+            self.assertIn("이전 날짜에 남은 오류 1곳", out)
+
     def test_cache_upgrade_atomic_failure_and_resume(self):
         with (tempfile.TemporaryDirectory() as d, redirect_stdout(StringIO()),
               patch.dict(os.environ, DART_API_KEY="mock"), patch.object(c.time, "sleep")):

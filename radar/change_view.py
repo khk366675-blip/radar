@@ -3,7 +3,7 @@
 import json
 
 from .business import read
-from .changes import SALES_VERSION, THRESHOLD, snapshot
+from .changes import THRESHOLD, needs_sales_review, snapshot
 from .financials import DART
 
 
@@ -20,6 +20,10 @@ def panel(root, signals=None):
     omitted = {r["code"]: r for r in market.get("omitted", [])}
     results = []
     for code, x in rows.items():
+        if x.get("sales_version") and needs_sales_review(x):
+            # Do not expose stale positive filters while fresh evidence is pending.
+            x = dict(x, sales_version=None, sales=[],
+                     sales_note="검산 기준 변경 · 15번에서 원문 재검토 예정")
         state = (
             "조회 오류"
             if x.get("error")
@@ -74,7 +78,16 @@ def panel(root, signals=None):
         option += "<option>변화 포착 · 매출과 이익률 상승</option><option>변화 포착 · 매출 감소</option><option>변화 포착 · 실적 미비교</option>"
     errors = sum(bool(x.get("error")) for x in results)
     compared = [r for r in results if r["state"] in {"변화 포착", "기준 미충족"}]
-    pending = sum(r.get("sales_version") != SALES_VERSION for r in compared)
+    pending = sum(not r.get("sales_version") for r in compared)
+    latest = max((r.get("attempt", "") for r in results), default="")
+    recent = [r for r in results if r.get("attempt") == latest]
+    failed = sum(bool(r.get("error")) for r in recent)
+    summary = ""
+    if len(latest) == 10 and latest.replace("-", "").isdigit():
+        summary = (
+            f"<p>마지막 시도일 {latest} · 이날 시도한 {len(recent):,}곳 중 오류 {failed:,}곳"
+            f" · 이전 날짜에 남은 오류 {errors - failed:,}곳</p>"
+        )
     checked = [r for r in compared if any("delta" in a for a in r.get("sales", []))]
     count = sum("delta" in a for r in checked for a in r["sales"])
     payload = (
@@ -86,7 +99,7 @@ def panel(root, signals=None):
     return (
         out
         + f"""
-<p>14번 수집 기업 중 {len(ready):,}곳 대상 · 비교 대기 {len(ready) - len(rows):,}곳 · 보류 {len(rows) - done - errors:,}곳 · 조회 오류 {errors:,}곳</p>
+<p>14번 수집 기업 중 {len(ready):,}곳 대상 · 비교 대기 {len(ready) - len(rows):,}곳 · 보류 {len(rows) - done - errors:,}곳 · 조회 오류 {errors:,}곳</p>{summary}
 <div class="mixstats"><span>품목 비교 <b>{done:,}곳</b></span><span>그중 비중 비교 <b>{measured:,}곳</b></span><span>변화 포착 <b>{hits:,}곳</b></span></div>
 <div class="mixstats"><span>품목 매출액 확인 <b>{len(checked):,}곳 · {count:,}품목</b></span><span>전 품목 금액 미확인 <b>{done - len(checked) - pending:,}곳</b></span><span>금액 재검토 대기 <b>{pending:,}곳</b></span></div>
 {extra}<p>추가 표기는 전년 ‘사업의 내용’에서 같은 문구를 찾지 못한 경우다. 명칭 변경이나 분류 조정도 포함될 수 있다. 비중은 해당 표 안에서 {THRESHOLD}%p 이상 변한 항목을 표시한다.</p>
@@ -175,6 +188,7 @@ function salesLine(parent,r,x,focus=false){
   add(proof,'small',s.year+'년 표 '+t.number+' · '+p.row+'행 · '+p.path.join(' / ')+' · '+(s.scope||'범위 미확인'));
   add(proof,'small',(c?.header||'열 미확인')+'　'+(p.current?.raw||'미기재')+' '+(s.unit||'단위 미확인'));
   if(c?.total)add(proof,'small','합계 '+c.total.raw+' '+s.unit+' · 세부 합산 오차 '+won(c.gap)+' / 허용 '+won(c.tolerance));
+  if(c?.detail_share_sum!=null)add(proof,'small','합계 비율 미기재 · 세부 비중 합 '+percent(c.detail_share_sum)+'%');
   if(s.note)add(proof,'small',s.note);
  }
  if(a.current?.prior)add(proof,'small','당기 표 전년 열 '+(a.current.prior.raw||'미기재')+' '+r.target.sales.unit);
@@ -236,6 +250,7 @@ function render(){
    continue;
   }
   add(item,'small',r.measured?'품목·표 내 비중 비교':'양쪽 비중 검증 불가');
+  if(r.sales_note)add(item,'small',r.sales_note);
   if(r.target?.context)add(item,'small','당기 표 앞 문구　'+r.target.context);
   for(const x of r.changes){
    if(!rowFilter||selected(r,x))salesLine(item,r,x,rowFilter);

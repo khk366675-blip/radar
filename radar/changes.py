@@ -19,7 +19,7 @@ from .customs import put
 
 SCHEMA = 1
 RETRY_VERSION = 2
-SALES_VERSION = 1
+SALES_VERSION = 2
 THRESHOLD = 3
 LABEL = re.compile(
     r"(?:주요)?(?:품목명?|제품(?:군|명|및서비스)?|상품명?|서비스명?|생산품목|제품구분|제품종류|제품및상품)"
@@ -137,7 +137,7 @@ def columns(rows, year):
     return labels, shares[0] if len(shares) == 1 else None, 2 if second else 1
 
 
-def product_table(rows, year, caption="", note="", evidence=None, comparative=True):
+def product_table(rows, year, caption="", note="", evidence=None, comparative=True, month=12):
     if len(rows) < 2:
         return
     # A unit caption can be inside the same table. A fiscal term can
@@ -164,7 +164,7 @@ def product_table(rows, year, caption="", note="", evidence=None, comparative=Tr
     depth = start + len(original) - len(rows)
     if evidence is not None:
         sales, items = amounts.evidence(
-            original, labels, depth, year, caption, note, norm, comparative
+            original, labels, depth, year, caption, note, norm, comparative, month
         )
         evidence["sales"] = sales
     if any("주요사업내용" in norm(v) for v in rows[0]) and all(
@@ -225,7 +225,7 @@ def product_table(rows, year, caption="", note="", evidence=None, comparative=Tr
     return (tuple(norm(rows[0][j]) for j in labels), entries)
 
 
-def tables(page, year, comparative=True):
+def tables(page, year, comparative=True, month=12):
     markers = list(HEADING.finditer(page))
     for i, m in enumerate(markers):
         title = re.sub(r"\s+", "", clean(m[1]))
@@ -260,18 +260,18 @@ def tables(page, year, comparative=True):
                 continue
             stop = matches[n].start() if n < len(matches) else len(part)
             tail = clean(part[end:stop])[:200]
-            note = re.split(r"\s+(?:[가-힣]|\d+)[.)]\s+", tail)[0] if re.match(
-                r"^(?:※|주\s*\d*\)|\(?단\s*위|연결|별도|개별|\*|기준)", tail
+            note = re.split(r"\s+(?:[가-힣][.]|\(?\d+\)|\d+[.])\s+", tail)[0] if re.match(
+                r"^(?:※|\(\s*\*+\s*\)|주\s*\d*\)|\(?단\s*위|연결|별도|개별|\*|기준)", tail
             ) else ""
             meta = dict(number=n, context=context)
-            parsed = product_table(rows, year, caption, note, meta, comparative)
+            parsed = product_table(rows, year, caption, note, meta, comparative, month)
             if parsed:
                 yield (*parsed, meta)
 
 
-def compare(before, after, year):
-    old = list(tables(before, str(int(year) - 1), comparative=False))
-    new = list(tables(after, str(year)))
+def compare(before, after, year, month=12):
+    old = list(tables(before, str(int(year) - 1), comparative=False, month=month))
+    new = list(tables(after, str(year), month=month))
     if not old or not new:
         raise Skip("품목 표 미확인")
     pairs = []
@@ -454,6 +454,28 @@ def snapshot(root):
     return ready, stored, active
 
 
+def needs_sales_review(row):
+    """Leave unaffected previous comparisons eligible for receipt reuse."""
+    version = row.get("sales_version")
+    if version != 1:
+        return version != SALES_VERSION
+    a = row.get("source", {}).get("sales", {})
+    b = row.get("target", {}).get("sales", {})
+    if amounts.basis_changed(a, b):
+        return True
+    for t in (a, b):
+        if t.get("reason") in {"연간 기간 미확인", "결합 셀 합계 비율 미확인"}:
+            return True
+        if t.get("reason") == "결산연도·매출액 열 미확인" and (
+            "당기" in t.get("caption", "")
+            or (t.get("year") and t["year"] in t.get("caption", "")
+                and any(norm(h).startswith(("매출유형", "매출비율", "매출비중"))
+                        for h in t.get("headers", [])))
+        ):
+            return True
+    return False
+
+
 def run(root, limit, today=None):
     today = today or datetime.now(b.sources.KST).date()
     key = os.getenv("DART_API_KEY", "").strip()
@@ -502,8 +524,8 @@ def run(root, limit, today=None):
     # A successful v1 record stays visible until individually upgraded.
     pending = sorted(
         (code for code, row in active.items() if not row.get("error")
-         and not row.get("skip") and row.get("sales_version") != SALES_VERSION),
-        key=order,
+         and not row.get("skip") and needs_sales_review(row)),
+        key=lambda code: (not active[code].get("sales_version"), order(code)),
     )
     budget = max(1, limit // 4)
     upgrades = pending[:max(1, budget // 2)] if limit > 1 or not retry else []
@@ -527,7 +549,7 @@ def run(root, limit, today=None):
             if (
                 old.get("checked")
                 and old.get("retry_version") == RETRY_VERSION
-                and (old.get("skip") or old.get("sales_version") == SALES_VERSION)
+                and (old.get("skip") or not needs_sales_review(old))
                 and all(old.get(k) == v for k, v in filings.items())
             ):
                 return dict(
@@ -540,7 +562,8 @@ def run(root, limit, today=None):
                 meta["rid"], meta["corp"], meta["period"]
             )
             return dict(
-                meta, checked=str(today), **compare(before, after, meta["period"][:4])
+                meta, checked=str(today),
+                **compare(before, after, meta["period"][:4], int(meta["period"][5:]))
             )
         except Skip as exc:
             if old.get("changes") is not None and meta.get("rid") and all(

@@ -46,6 +46,31 @@ def scope(text):
     return " ".join([*kinds, *segments]) or "표 기준"
 
 
+def annual_period(title, caption, year, month):
+    """Accept explicit calendar years only for December issuers."""
+    s = compact(caption + " " + title)
+    if month == 12:
+        s = re.sub(
+            rf"(?<!\d){year}(?:[./-]0?1[./-]0?1[.]?[~∼]{year}[./-]12[./-]31(?!\d)"
+            rf"|년0?1월?[~∼]12월)", "연간", s
+        )
+    # A percentage range in nearby prose is not a reporting period.
+    s = re.sub(r"\d+(?:\.\d+)?%?[~∼]\d+(?:\.\d+)?%", "", s)
+    return not re.search("분기|반기|개월|월간|결산기변경|[~∼]", s)
+
+
+def accounting_basis(info):
+    text = compact(info.get("caption", "") + " " + info.get("note", ""))
+    return set(re.findall(
+        r"총액(?:기준|표시|인식)|순액(?:기준|표시|인식)|유상사급|소급정산|상계\)?(?:처리)?(?:이전|이후|전|후)?",
+        text,
+    ))
+
+
+def basis_changed(a, b):
+    return accounting_basis(a) != accounting_basis(b)
+
+
 def metric(headers, year, caption, reported):
     candidates = []
     dated = any(YEAR.search(h) for h in headers)
@@ -58,13 +83,16 @@ def metric(headers, year, caption, reported):
         elif not (
             ("당기" in h and year == reported)
             or ("전기" in h and int(year) == int(reported) - 1)
-            or (year == reported and set(YEAR.findall(caption)) == {year}
+            or (year == reported and (set(YEAR.findall(caption)) == {year}
+                     or (not YEAR.search(caption) and "당기" in caption))
                 and not re.search("전기|전년", h))
         ):
             continue
         if EXCLUDED.search(h) or re.search("분기|반기|누적|개월|월간|예상|계획|목표|전년대비|증감", h):
             continue
-        sales = bool(re.search(r"매출(?:액|금액)?", h))
+        if re.search("매출유형|매출구분|매출분류|매출종류|매출품목", h):
+            continue
+        sales = "매출" in h
         ratio = bool(re.search(r"비율|비중|구성비|점유율|%", h))
         # A parent '매출액' over separate 금액 / 비율 must not turn
         # the percentage subcolumn into an amount.
@@ -72,12 +100,20 @@ def metric(headers, year, caption, reported):
         if ratio and (not sales or ("매출" not in leaf and re.search("비율|비중|구성비|%", leaf))):
             continue
         bare = re.sub(r"20\d\d년도?|20\d\d|제\d+기|[()\[\]./]", "", h)
-        if sales or not bare or (bare == "금액" and "매출" in caption):
-            candidates.append((i, not sales or ratio))
+        if sales or not bare or (bare == "금액" and "매출" in compact(caption)):
+            candidates.append((i, not bare or ratio))
+    # A dedicated sales column takes precedence over a neighbouring
+    # '매출비중' that also contains the word '매출'.
+    direct = [item for item in candidates if not item[1]]
+    if direct and all(
+        not combined or re.search("비중|비율|구성비|점유율", headers[i])
+        for i, combined in candidates
+    ):
+        candidates = direct
     return candidates[0] if len(candidates) == 1 else (None, False)
 
 
-def evidence(rows, labels, start, year, caption, note, norm, comparative):
+def evidence(rows, labels, start, year, caption, note, norm, comparative, month=12):
     """Inspect the selected table only. Keep aggregate rows out of the item map."""
     headers = [" / ".join(dict.fromkeys(row[j] for row in rows[:start]))
                for j in range(len(rows[0]))]
@@ -90,13 +126,13 @@ def evidence(rows, labels, start, year, caption, note, norm, comparative):
     unit = next(iter(units)) if len(units) == 1 else ""
     basis = scope(" ".join([caption, title, note]))
     info = dict(year=year, unit=unit, scope=basis, headers=headers,
-                caption=caption[-200:], note=note[:160])
+                caption=caption[-250:], note=note[:200])
     reason = ""
     if not unit or re.search(r"USD|EUR|JPY|CNY|달러|엔화|위안|[$€¥]", text, re.I):
         reason = "원화 단위 미확인·혼재"
     elif not basis or re.search("회사명|법인명|종속회사", compact(title)):
         reason = "사업 범위·분류 확인 필요"
-    elif re.search("분기|반기|개월|월간|결산기변경|[~∼]", compact(title + caption)):
+    elif not annual_period(title, caption, year, month):
         reason = "연간 기간 미확인"
     elif EXCLUDED.search(compact(caption[-55:])):
         reason = "매출 표 구분 불가"
@@ -117,7 +153,8 @@ def evidence(rows, labels, start, year, caption, note, norm, comparative):
         col = info[field] = dict(header=headers[j], year=target, column=j + 1)
         if combined and "매출" not in headers[j] and EXCLUDED.search(compact(title)):
             reason = reason or "결합 셀 매출 구분 불가"
-        details, totals = [], []
+        details, totals, ratios = [], [], []
+        plain_total = False
         missing = False
         for i, row in enumerate(rows[start:], start + 1):
             if len(row) != len(headers):
@@ -133,13 +170,19 @@ def evidence(rows, labels, start, year, caption, note, norm, comparative):
             if names & TOTAL:
                 totals.append(v)
                 if combined and not re.search(r"\(100(?:\.0+)?%\)$", compact(raw)):
-                    reason = reason or "결합 셀 합계 비율 미확인"
+                    plain_total = True
+                    if "%" in raw or "매출" not in compact(headers[j]):
+                        reason = reason or "결합 셀 합계 비율 미확인"
                 continue
             if any(s.endswith(("합계", "총계")) for s in names):
                 missing = True
                 continue
-            if combined and not re.search(r"%\s*\)$", raw):
-                v = None
+            if combined:
+                part = CELL.fullmatch(compact(raw))
+                if not part or part[2] is None or not 0 <= float(part[2]) <= 100:
+                    v = None
+                else:
+                    ratios.append(float(part[2]))
             if v is None:
                 missing = True
             else:
@@ -159,6 +202,10 @@ def evidence(rows, labels, start, year, caption, note, norm, comparative):
                 gap = sum(x["won"] for x in details) - total["won"]
                 tol = (sum(x["step"] for x in details) + total["step"]) // 2
                 col.update(gap=gap, tolerance=tol)
+                if plain_total:
+                    col["detail_share_sum"] = round(sum(ratios), 6)
+                    if not 99.5 <= col["detail_share_sum"] <= 100.5:
+                        reason = reason or "결합 셀 세부 비중 합계 불일치"
                 if abs(gap) > tol:
                     reason = reason or "표 합계 불일치"
         elif combined:
@@ -178,6 +225,8 @@ def compare(left, right, src, dest, norm):
     """Cross-check the comparative column before accepting the current pair."""
     a, b = src["sales"], dest["sales"]
     reason = a["reason"] or b["reason"]
+    if not reason and basis_changed(a, b):
+        reason = "상계·총액·순액 등 매출 인식 기준 주석 차이"
     if not reason and a["scope"] != b["scope"]:
         reason = "연결·별도 또는 사업 범위 변경"
     total_a = a.get("current", {}).get("total")
