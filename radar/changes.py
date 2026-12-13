@@ -20,7 +20,7 @@ from .customs import put
 
 SCHEMA = 1
 RETRY_VERSION = 2
-SALES_VERSION = 2
+SALES_VERSION = 3
 THRESHOLD = 3
 LABEL = re.compile(
     r"(?:주요)?(?:품목명?|제품(?:군|명|및서비스)?|상품명?|서비스명?|생산품목|제품구분|제품종류|제품및상품)"
@@ -180,7 +180,7 @@ def product_table(rows, year, caption="", note="", evidence=None, comparative=Tr
     entries = {}
     values = []
     valid = bool(share)
-    for row in rows[start:]:
+    for index, row in enumerate(rows[start:]):
         if len(row) != len(rows[0]):
             valid = False
             continue
@@ -196,7 +196,12 @@ def product_table(rows, year, caption="", note="", evidence=None, comparative=Tr
             j, explicit = share
             fraction = pct(row[j], explicit)
             if fraction is None:
-                valid = False
+                # Exclude only paired dashes already reconciled by the money
+                # validator. A missing percentage alone still invalidates shares.
+                col = sales.get("current", {}) if evidence is not None else {}
+                if (evidence is None or depth + 1 + index not in col.get("omitted", [])
+                        or sales["reason"] or j != col["column"]):
+                    valid = False
             else:
                 values.append(fraction)
         if (
@@ -224,6 +229,88 @@ def product_table(rows, year, caption="", note="", evidence=None, comparative=Tr
         for entry in entries.values():
             entry["value"] = None
     return (tuple(norm(rows[0][j]) for j in labels), entries)
+
+
+def bind_terms(page, rows, caption, year):
+    """Bind numbered periods by matching complete revenue columns in this filing."""
+    if (len(rows) < 5 or any(len(row) != len(rows[0]) for row in rows)
+            or not amounts.annual_period(" ".join(rows[0] + rows[1]), caption, year, 12)):
+        return
+    if amounts.YEAR.search(" ".join(rows[0])) or re.search(
+            r"예상|계획|목표|전망|추정|누적|분기|반기|USD|달러", caption, re.I):
+        return
+    terms = {}
+    for j, name in enumerate(rows[0]):
+        term = re.fullmatch(r"제(\d{1,3})기", amounts.compact(name))
+        if not term:
+            continue
+        t = int(term[1])
+        if norm(rows[1][j]) == "매출액":
+            if t in terms:
+                return
+            terms[t] = j
+    if len(terms) < 2 or max(terms)-min(terms)+1 != len(terms):
+        return
+    units = re.findall(r"단위[:：](백만원|천원|억원|원)(?=[)\],]|$)", amounts.compact(caption))
+    if len(units) != 1 or not any(norm(v) in amounts.TOTAL for v in rows[-1]):
+        return
+    unit = units[0]
+
+    def signature(table, col):
+        cells = [amounts.parse(row[col], unit) for row in table[2:]]
+        if not all(cells):
+            return
+        values = tuple(x["won"] for x in cells)
+        if (min(values) > 0 and sum(values[:-1]) == values[-1]
+                and len(set(values[:-1])) >= 2):
+            return values
+
+    target = {t: signature(rows, j) for t, j in terms.items()}
+    if None in target.values() or len(set(target.values())) != len(target):
+        return
+    matches = []
+    for n, m in enumerate(re.finditer(r"<table\b[^>]*>.*?</table>", page, re.I | re.S), 1):
+        if "매출액" not in norm(clean(m[0][:5000])):
+            continue
+        ref = grid(m[0])
+        if (len(ref) != len(rows) or any(len(row) != len(ref[0]) for row in ref)
+                or not any(norm(v) in amounts.TOTAL for v in ref[-1])):
+            continue
+        # Only take a directly preceding unit legend, never an earlier table's unit.
+        context = amounts.compact(clean(page[max(0, m.start()-500):m.start()]))
+        if re.search("분기|반기|개월|누적|예상|계획|목표|전망|추정", context[-48:]):
+            continue
+        if not re.search(rf"단위[:：]{unit}[)\]]$", context):
+            continue
+        found = {}
+        for j, h in enumerate(ref[0]):
+            date = re.fullmatch(r"(20\d\d)년(?:\((전전기|전기|당기)\))?", amounts.compact(h))
+            if date and norm(ref[1][j]) == "매출액":
+                y = int(date[1])
+                if date[2] and {int(year): "당기", int(year)-1: "전기",
+                                int(year)-2: "전전기"}.get(y) != date[2]:
+                    found = {}
+                    break
+                if y in found:
+                    found = {}
+                    break
+                found[y] = (signature(ref, j), j+1)
+        high = max(terms)
+        if all(found.get(int(year)+t-high, (None,))[0] == values
+               for t, values in target.items()):
+            matches.append((n, found))
+    if len(matches) != 1:
+        return
+    number, found = matches[0]
+    converted, proof = list(rows[0]), []
+    for j, name in enumerate(rows[0]):
+        term = re.fullmatch(r"제(\d{1,3})기", amounts.compact(name))
+        if term and int(term[1]) in terms:
+            y = int(year)+int(term[1])-max(terms)
+            converted[j] = f"{y}년({name})"
+            if j == terms[int(term[1])]:
+                proof.append(dict(term=name, year=y, column=found[y][1]))
+    return [converted, *rows[1:]], dict(table=number, columns=proof, details=len(rows)-3)
 
 
 def tables(page, year, comparative=True, month=12):
@@ -265,6 +352,10 @@ def tables(page, year, comparative=True, month=12):
                 r"^(?:※|\(\s*\*+\s*\)|주\s*\d*\)|\(?단\s*위|연결|별도|개별|\*|기준)", tail
             ) else ""
             meta = dict(number=n, context=context)
+            if month == 12 and any(re.fullmatch(r"제\d+기", norm(v)) for v in rows[0]):
+                binding = bind_terms(page, rows, caption, year)
+                if binding:
+                    rows, meta["term_reference"] = binding
             parsed = product_table(rows, year, caption, note, meta, comparative, month)
             if parsed:
                 yield (*parsed, meta)
@@ -341,6 +432,42 @@ def compare(before, after, year, month=12):
     )
 
 
+def attachment_body(history, code, corp, period, latest):
+    """A correction to an attachment must not overwrite the annual body."""
+    if not isinstance(history, dict) or not isinstance(history.get("list"), list):
+        return
+    if (history.get("status") != "000" or str(history.get("total_page", 1)) != "1"
+            or str(history.get("total_count", len(history["list"]))) != str(len(history["list"]))):
+        return
+    forms = {}
+    suffix = f"사업보고서({period})"
+    for item in history.get("list", []):
+        if not isinstance(item, dict):
+            return
+        if item.get("corp_code") != corp:
+            continue
+        name = re.sub(r"\s+", "", item.get("report_nm", ""))
+        if not name.endswith(suffix):
+            continue
+        rid = item.get("rcept_no", "")
+        if (not re.fullmatch(r"\d{14}", rid) or rid in forms or rid > latest
+                or (item.get("stock_code") or "").strip() not in {"", code}
+                or "철" in (item.get("rm") or "")):
+            return
+        forms[rid] = name[:-len(suffix)]
+    if forms.get(latest) not in {"[첨부정정]", "[첨부추가]"}:
+        return
+    bodies = []
+    for rid, prefix in sorted(forms.items()):
+        if prefix in {"[첨부정정]", "[첨부추가]"}:
+            continue
+        if prefix not in {"", "[기재정정]"} or (bodies and not prefix):
+            return
+        bodies.append(rid)
+    if bodies and not forms[bodies[0]]:
+        return bodies[-1]
+
+
 def pair(code, corp, key, today):
     params = dict(
         crtfc_key=key,
@@ -359,6 +486,7 @@ def pair(code, corp, key, today):
     ):
         raise b.Missing("사업보고서 목록 재확인")
     by_period = {}
+    attachments = set()
     for x in payload.get("list") or []:
         if x.get("corp_code") != corp or (x.get("stock_code") or "").strip() not in {
             "",
@@ -375,6 +503,8 @@ def pair(code, corp, key, today):
             and re.fullmatch(r"\d{14}", rid)
             and rid[:8] <= today.strftime("%Y%m%d")
         ):
+            if re.match(r"^\[첨부(?:정정|추가)\]", x["report_nm"].strip()):
+                attachments.add(rid)
             period = match[1] + "." + match[2]
             by_period[period] = max(rid, by_period.get(period, ""))
     if not by_period:
@@ -383,9 +513,24 @@ def pair(code, corp, key, today):
     last = str(int(this[:4]) - 1) + this[4:]
     if last not in by_period or by_period[last] == by_period[this]:
         raise Skip("전년 동월 사업보고서 없음")
-    return dict(
-        period=this, prev_period=last, rid=by_period[this], prev_rid=by_period[last]
-    )
+    result = dict(period=this, prev_period=last, rid=by_period[this], prev_rid=by_period[last])
+    if {by_period[this], by_period[last]} & attachments:
+        params["last_reprt_at"] = "N"
+        try:
+            history = json.loads(b.sources.fetch(b.API + "list.json?" + urlencode(params)))
+        except (RuntimeError, ValueError, OSError):
+            # Still allow the exact receipt's viewer to resolve its parent.
+            return result
+        for prefix, period in (("", this), ("prev_", last)):
+            rid = by_period[period]
+            if rid in attachments:
+                body = attachment_body(history, code, corp, period, rid)
+                if not body:
+                    # No historical substitution. The viewer may still provide
+                    # an explicit parent link for this exact final receipt.
+                    continue
+                result[prefix+"annual_rid"] = body
+    return result
 
 
 def request_stage(stage, fn, *args):
@@ -462,8 +607,22 @@ def snapshot(root):
 def needs_sales_review(row):
     """Leave unaffected previous comparisons eligible for receipt reuse."""
     version = row.get("sales_version")
-    if version != 1:
+    if version not in (1, 2):
         return version != SALES_VERSION
+    for side in ("source", "target"):
+        info = row.get(side, {}).get("sales", {})
+        headers = info.get("headers", [])
+        if (info.get("reason") == "연간 기간 미확인"
+                and re.search(r"['’]\d\d[./-]", info.get("caption", ""))):
+            return True
+        if info.get("reason") == "결산연도·매출액 열 미확인" and (
+            any(re.fullmatch(r"제\d+기매출액", norm(h)) for h in headers)
+            or ("매출유형" in map(norm, headers)
+                and any(norm(h).endswith("금액") for h in headers))
+        ):
+            return True
+    if version == 2:
+        return False
     a = row.get("source", {}).get("sales", {})
     b = row.get("target", {}).get("sales", {})
     if amounts.basis_changed(a, b):
@@ -479,6 +638,41 @@ def needs_sales_review(row):
         ):
             return True
     return False
+
+
+def review_cached(root, rows):
+    """Read-only projection of the same two verified receipts. No listing refresh."""
+    revised = {}
+    for code, row in rows.items():
+        if (row.get("error") or row.get("skip") or not row.get("annual_routes")
+                or not needs_sales_review(row)):
+            continue
+        try:
+            corp = row["corp"]
+            pages = []
+            for prefix in ("prev_", ""):
+                rid = row.get(prefix+"annual_rid") or row[prefix+"rid"]
+                if not re.fullmatch(r"\d{14}", rid) or not re.fullmatch(r"\d{8}", corp):
+                    break
+                path = root / "business" / "annual" / corp / (rid + ".json.gz")
+                data = annual.read_cache(path, [rid, corp, row[prefix+"period"], 1])
+                if not data or data[0] != row[prefix+"body_rid"]:
+                    break
+                pages.append(data[1])
+            if len(pages) != 2:
+                continue
+            year, month = map(int, row["period"].split("."))
+            if row["prev_period"] != f"{year-1}.{month:02}":
+                continue
+            result = compare(*pages, year, month)
+            # A parser upgrade must not silently replace the selected table
+            # or remove a previously published change.
+            if (all(row[k]["number"] == result[k]["number"] for k in ("source", "target"))
+                    and all(hit in result["changes"] for hit in row["changes"])):
+                revised[code] = dict(row, **result, cached_review=True)
+        except (Skip, KeyError, ValueError, TypeError, IndexError, OSError):
+            continue
+    return revised
 
 
 def mix_targets(targets, active):
@@ -507,6 +701,13 @@ def run(root, limit, today=None):
         print("15번은 14번에 저장된 기업과 2번에 등록한 DART 키가 필요합니다.")
         return 1
 
+    reviewed = review_cached(root, active)
+    if reviewed:
+        stored.update(reviewed)
+        put(root / "business" / "changes.json", stored)
+        active.update(reviewed)
+        print(f"기존 원문 {len(reviewed)}곳 재검산 · 신규 조회 한도와 별도")
+
     def due(code):
         entry = active.get(code, {})
         return entry.get("attempt", "") <= str(
@@ -518,16 +719,20 @@ def run(root, limit, today=None):
             code.encode()
         ).hexdigest()
 
+    def unresolved_file(row):
+        return "응답 014" in row.get("error", "") and not row.get("history_checked")
+
     # Retry old failures promptly without starving unvisited issuers.
     retry = sorted(
         (
             code
             for code, row in active.items()
             if row.get("error")
-            and (row.get("retry_version") != RETRY_VERSION or due(code))
+            and (row.get("retry_version") != RETRY_VERSION or due(code) or unresolved_file(row))
         ),
         key=order,
     )
+    retry.sort(key=lambda code: not unresolved_file(active[code]))
     # Give changed table parsing rules a bounded chance to revisit past skips.
     recheck = sorted(
         (
@@ -564,6 +769,8 @@ def run(root, limit, today=None):
     )
 
     prefer_archive = Event()
+    if any(annual.XML in (row.get("annual_routes") or {}).values() for row in active.values()):
+        prefer_archive.set()
     xml_paused = Event()
 
     def worker(code):
@@ -580,18 +787,19 @@ def run(root, limit, today=None):
                 and old.get("retry_version") == RETRY_VERSION
                 and (old.get("skip") or not needs_sales_review(old))
                 and all(old.get(k) == v for k, v in filings.items())
+                and all(old.get(k) == filings.get(k) for k in ("annual_rid", "prev_annual_rid"))
             ):
                 return dict(
                     old, attempt=str(today), checked=str(today), error="", failed={}
                 )
             # When the viewer was unreachable, try the official archive
-            # first. Never substitute another issuer or historical receipt.
+            # first. Only follow confirmed annual bodies in the same history.
             prior_error = old.get("error", "")
             prefer = prefer_archive.is_set() or (
                 annual.is_transport(prior_error) and "목록" not in prior_error
             )
             meta["prev_body_rid"], before = annual.acquire(
-                root, key, meta["prev_rid"], meta["corp"], meta["prev_period"],
+                root, key, meta.get("prev_annual_rid", meta["prev_rid"]), meta["corp"], meta["prev_period"],
                 load_report, prefer, trace, xml_paused,
             )
             first = trace[meta["prev_period"]]
@@ -599,7 +807,7 @@ def run(root, limit, today=None):
                 prefer_archive.set()
             prefer = first.startswith(annual.XML) or prefer_archive.is_set()
             meta["body_rid"], after = annual.acquire(
-                root, key, meta["rid"], meta["corp"], meta["period"],
+                root, key, meta.get("annual_rid", meta["rid"]), meta["corp"], meta["period"],
                 load_report, prefer, trace, xml_paused,
             )
             if not prefer and trace[meta["period"]] == annual.XML:
@@ -640,6 +848,7 @@ def run(root, limit, today=None):
             retry_version=RETRY_VERSION,
             failed=failed,
             failed_routes=trace,
+            history_checked=True,
         )
 
     errors = skipped = found = 0
@@ -679,7 +888,8 @@ def run(root, limit, today=None):
             stats = dict(started=started, planned=len(targets), attempted=i,
                          unseen=unseen, retried=retried, upgraded=upgraded,
                          compared=i-errors-skipped, errors=errors, skipped=skipped,
-                         xml=archive_count, cached=cache_count, stopped=stopped)
+                         xml=archive_count, cached=cache_count, stopped=stopped,
+                         reviewed=len(reviewed))
             try:
                 put(root / "business" / "changes_last.json", stats)
             except OSError:

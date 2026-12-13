@@ -90,7 +90,7 @@ def menu():
     if data is None:
         return
     while True:
-        print("\nRADAR  0.7.4   |   수집 기록", data)
+        print("\nRADAR  0.7.5   |   수집 기록", data)
         print("1  일일 수집                 2  API 키 설정 및 확인")
         print("3  KIND PDF 포함 수집        4  최근 보고서 열기")
         print("5  저장된 키 삭제            6  탐색기에서 보고서 찾기")

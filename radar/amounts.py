@@ -50,6 +50,11 @@ def annual_period(title, caption, year, month):
     """Accept explicit calendar years only for December issuers."""
     s = compact(caption + " " + title)
     if month == 12:
+        # Require the full year elsewhere and both abbreviated dates to agree.
+        if set(YEAR.findall(s)) == {year}:
+            short = rf"['’]{year[-2:]}"
+            s = re.sub(rf"{short}[./-]0?1[./-]0?1[.]?[~∼]{short}[./-]12[./-]31(?!\d)",
+                       "연간", s)
         s = re.sub(
             rf"(?<!\d){year}(?:[./-]0?1[./-]0?1[.]?[~∼]{year}[./-]12[./-]31(?!\d)"
             rf"|년0?1월?[~∼]12월)", "연간", s
@@ -138,12 +143,28 @@ def evidence(rows, labels, start, year, caption, note, norm, comparative, month=
         reason = "매출 표 구분 불가"
     extra = [j for j, h in enumerate(headers) if j not in labels and
              re.fullmatch("사업부문|사업부|부문|매출유형|사업구분|부문명", norm(h))]
+    kinds = [j for j, h in enumerate(headers) if norm(h) == "매출유형"]
+    typed = (len(kinds) == 1 and not EXCLUDED.search(compact(title))
+             and any(len(row) == len(headers) and norm(row[kinds[0]]).endswith("매출")
+                     for row in rows[start:]))
     items = {}
     for offset, field in [(0, "current"), (1, "prior")]:
         if offset and (not comparative or "current" not in info):
             break
         target = str(int(year) - offset)
         j, combined = metric(headers, target, caption, year)
+        typed_column = False
+        if (j is None and typed and not re.search(
+                "누적|예상|계획|목표|전년대비|증감|전망|예측|예산|추정", compact(title))):
+            # A bare amount must have one dated column and a sibling ratio.
+            choices = [k for k, h in enumerate(headers[:-1])
+                       if re.fullmatch(rf"{target}년도?(?:\(제\d+기\))?/금액", compact(h))
+                       and norm(h.split(" / ")[-1]) == "금액"
+                       and h.split(" / ")[:-1] == headers[k+1].split(" / ")[:-1]
+                       and norm(headers[k+1].split(" / ")[-1]) in {"비율", "비중", "구성비"}]
+            if len(choices) == 1:
+                j = choices[0]
+                info["typed"] = typed_column = True
         if j is None:
             if not offset:
                 reason = reason or "결산연도·매출액 열 미확인"
@@ -154,6 +175,7 @@ def evidence(rows, labels, start, year, caption, note, norm, comparative, month=
         if combined and "매출" not in headers[j] and EXCLUDED.search(compact(title)):
             reason = reason or "결합 셀 매출 구분 불가"
         details, totals, ratios = [], [], []
+        omitted = []
         plain_total = False
         missing = False
         for i, row in enumerate(rows[start:], start + 1):
@@ -183,7 +205,12 @@ def evidence(rows, labels, start, year, caption, note, norm, comparative, month=
                     v = None
                 else:
                     ratios.append(float(part[2]))
-            if v is None:
+            if typed_column and (
+                    compact(raw) == "-" and compact(row[j+1]) == "-"):
+                # Never assign a value to a dash. Require exact reconciliation
+                # of all other rows and a cross-filing prior-year check.
+                omitted.append(i)
+            elif v is None:
                 missing = True
             else:
                 details.append(v)
@@ -202,6 +229,10 @@ def evidence(rows, labels, start, year, caption, note, norm, comparative, month=
                 gap = sum(x["won"] for x in details) - total["won"]
                 tol = (sum(x["step"] for x in details) + total["step"]) // 2
                 col.update(gap=gap, tolerance=tol)
+                if omitted:
+                    col["omitted"] = omitted
+                    if gap or len(omitted) != 1 or len(details) < 2 or total["won"] <= 0:
+                        reason = reason or "미기재 행 외 금액 합산 불일치"
                 if plain_total:
                     col["detail_share_sum"] = round(sum(ratios), 6)
                     if not 99.5 <= col["detail_share_sum"] <= 100.5:
@@ -236,6 +267,8 @@ def compare(left, right, src, dest, norm):
         test = b["total_check"] = check(total_a, repeated)
         if abs(test["difference"]) > test["tolerance"]:
             reason = reason or "전년 합계 재작성·범위 변경 확인"
+    if (a.get("typed") or b.get("typed")) and not (total_a and repeated and total_b):
+        reason = reason or "매출유형 표 전년 합계 대조 필요"
     if a["scope"] == "표 기준" and not (total_a and repeated and total_b):
         reason = reason or "동일 범위 확인 불가 · 전년 합계 대조 필요"
     rows = []
