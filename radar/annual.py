@@ -48,20 +48,22 @@ def unpack(payload, rid):
             raise b.Missing("원본 인코딩 확인") from None
 
 
-def section(xml, corp):
-    """Project the DART annual business section into the existing table parser."""
+def section(xml, corp, form_code="11011"):
+    """Project the requested DART business section into the existing table parser."""
     xml = re.sub(r"<!--.*?-->", "", xml, flags=re.S)
     if re.search(r"<!DOCTYPE|<!ENTITY|<!\[CDATA\[", xml, re.I):
         raise b.Missing("원본 형식 확인")
     names = re.findall(r"<DOCUMENT-NAME\b([^>]*)>(.*?)</DOCUMENT-NAME>", xml, re.I | re.S)
     issuers = re.findall(r"<COMPANY-NAME\b([^>]*)>", xml, re.I)
+    kind = {"11011": "사업보고서", "11012": "반기보고서",
+            "11013": "분기보고서", "11014": "분기보고서"}[form_code]
     if (len(names) != 1 or not re.fullmatch(
-        r"(?:\[(?:기재)?정정\])?사업보고서", re.sub(r"\s+", "", clean(names[0][1]))
+        r"(?:\[(?:기재)?정정\])?" + kind, re.sub(r"\s+", "", clean(names[0][1]))
     )):
-        raise b.Missing("사업보고서 유형 확인")
+        raise b.Missing(kind + " 유형 확인")
     form = re.search(r"""\bACODE\s*=\s*["']([^"']+)["']""", names[0][0], re.I)
-    if form and form[1] != "11011":
-        raise b.Missing("사업보고서 서식 확인")
+    if form and form[1] != form_code:
+        raise b.Missing(kind + " 서식 확인")
     if len(issuers) != 1 or not re.search(
         rf"""\bAREGCIK\s*=\s*["']{re.escape(corp)}["']""", issuers[0], re.I
     ):
@@ -89,7 +91,7 @@ def section(xml, corp):
     return page
 
 
-def download(key, rid, corp):
+def download(key, rid, corp, form_code="11011"):
     url = b.API + "document.xml?" + urlencode(dict(crtfc_key=key, rcept_no=rid))
     try:
         payload = b.sources.fetch(url)
@@ -100,7 +102,7 @@ def download(key, rid, corp):
         raise b.Missing(safe) from None
     except (ValueError, OSError):
         raise b.Missing("응답 확인 필요") from None
-    return rid, section(unpack(payload, rid), corp)
+    return rid, section(unpack(payload, rid), corp, form_code)
 
 
 def read_cache(path, identity):

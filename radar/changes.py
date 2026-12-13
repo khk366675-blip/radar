@@ -313,7 +313,7 @@ def bind_terms(page, rows, caption, year):
     return [converted, *rows[1:]], dict(table=number, columns=proof, details=len(rows)-3)
 
 
-def tables(page, year, comparative=True, month=12):
+def product_grids(page):
     markers = list(HEADING.finditer(page))
     for i, m in enumerate(markers):
         title = re.sub(r"\s+", "", clean(m[1]))
@@ -351,14 +351,19 @@ def tables(page, year, comparative=True, month=12):
             note = re.split(r"\s+(?:[가-힣][.]|\(?\d+\)|\d+[.])\s+", tail)[0] if re.match(
                 r"^(?:※|\(\s*\*+\s*\)|주\s*\d*\)|\(?단\s*위|연결|별도|개별|\*|기준)", tail
             ) else ""
-            meta = dict(number=n, context=context)
-            if month == 12 and any(re.fullmatch(r"제\d+기", norm(v)) for v in rows[0]):
-                binding = bind_terms(page, rows, caption, year)
-                if binding:
-                    rows, meta["term_reference"] = binding
-            parsed = product_table(rows, year, caption, note, meta, comparative, month)
-            if parsed:
-                yield (*parsed, meta)
+            yield rows, caption, note, n, context
+
+
+def tables(page, year, comparative=True, month=12):
+    for rows, caption, note, n, context in product_grids(page):
+        meta = dict(number=n, context=context)
+        if month == 12 and any(re.fullmatch(r"제\d+기", norm(v)) for v in rows[0]):
+            binding = bind_terms(page, rows, caption, year)
+            if binding:
+                rows, meta["term_reference"] = binding
+        parsed = product_table(rows, year, caption, note, meta, comparative, month)
+        if parsed:
+            yield (*parsed, meta)
 
 
 def compare(before, after, year, month=12):
@@ -468,7 +473,7 @@ def attachment_body(history, code, corp, period, latest):
         return bodies[-1]
 
 
-def pair(code, corp, key, today):
+def pair(code, corp, key, today, failed_rids=()):
     params = dict(
         crtfc_key=key,
         corp_code=corp,
@@ -503,7 +508,8 @@ def pair(code, corp, key, today):
             and re.fullmatch(r"\d{14}", rid)
             and rid[:8] <= today.strftime("%Y%m%d")
         ):
-            if re.match(r"^\[첨부(?:정정|추가)\]", x["report_nm"].strip()):
+            if (rid in failed_rids or
+                    re.match(r"^\[첨부(?:정정|추가)\]", amounts.compact(x["report_nm"]))):
                 attachments.add(rid)
             period = match[1] + "." + match[2]
             by_period[period] = max(rid, by_period.get(period, ""))
@@ -720,7 +726,7 @@ def run(root, limit, today=None):
         ).hexdigest()
 
     def unresolved_file(row):
-        return "응답 014" in row.get("error", "") and not row.get("history_checked")
+        return "응답 014" in row.get("error", "") and row.get("history_version") != 2
 
     # Retry old failures promptly without starving unvisited issuers.
     retry = sorted(
@@ -780,7 +786,11 @@ def run(root, limit, today=None):
         meta = dict(ready[code], attempt=str(today), retry_version=RETRY_VERSION,
                     annual_routes=trace)
         try:
-            filings = request_stage("목록", pair, code, meta["corp"], key, today)
+            retry_ids = ()
+            if "응답 014" in old.get("error", ""):
+                failed = old.get("failed", {})
+                retry_ids = ((failed.get("prev_rid"), failed.get("rid")),)
+            filings = request_stage("목록", pair, code, meta["corp"], key, today, *retry_ids)
             meta.update(filings)
             if (
                 old.get("checked")
@@ -837,7 +847,7 @@ def run(root, limit, today=None):
                 "period",
                 "prev_period",
                 "body_rid",
-                "prev_body_rid",
+                "prev_body_rid", "annual_rid", "prev_annual_rid",
             )
             if k in meta
         }
@@ -848,13 +858,14 @@ def run(root, limit, today=None):
             retry_version=RETRY_VERSION,
             failed=failed,
             failed_routes=trace,
-            history_checked=True,
+            history_checked=True, history_version=2,
         )
 
     errors = skipped = found = 0
     started = datetime.now(b.sources.KST).strftime("%Y-%m-%d %H:%M:%S")
     retried = upgraded = unseen = 0
     archive_count = cache_count = 0
+    stopped = False
     with ThreadPoolExecutor(max_workers=3) as pool:
         for start in range(0, len(targets), 5):
             batch = targets[start:start + 5]
@@ -902,4 +913,10 @@ def run(root, limit, today=None):
             if stopped:
                 print(f"5곳 연속 연결 실패 · 나머지 {len(targets)-i}곳은 다음 실행에서 이어갑니다.")
                 break
+    if not stopped and not xml_paused.is_set():
+        from . import continuity
+        try:
+            continuity.run(root, key, today, min(15, limit))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print("품목 분기 대조 보류 · 연간 결과 유지 ·", type(exc).__name__)
     return 2 if errors else 0
