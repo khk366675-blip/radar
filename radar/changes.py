@@ -13,12 +13,13 @@ from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from urllib.parse import urlencode
 
-from . import business as b
+from . import amounts, business as b
 from .contracts import clean, decode
 from .customs import put
 
 SCHEMA = 1
-RETRY_VERSION = 1
+RETRY_VERSION = 2
+SALES_VERSION = 1
 THRESHOLD = 3
 LABEL = re.compile(
     r"(?:주요)?(?:품목명?|제품(?:군|명|및서비스)?|상품명?|서비스명?|생산품목|제품구분|제품종류|제품및상품)"
@@ -93,8 +94,13 @@ def columns(rows, year):
     second = (
         len(rows) > 1
         and len(rows[1]) == len(top)
-        and any(RATIO.fullmatch(norm(c)) for c in rows[1])
-        and any("매출" in c for c in rows[1])
+        and (
+            (any(RATIO.fullmatch(norm(c)) for c in rows[1])
+             and any("매출" in norm(c) for c in top + rows[1]))
+            or (any(YEAR.search(c) for c in top) and "매출액" in map(norm, rows[1]))
+            or (any(YEAR.search(c) for c in rows[1]) and "매출액" in head
+                and not any(YEAR.search(c) for c in top))
+        )
     )
     lower = list(map(norm, rows[1])) if second else head
     labels = [j for j, h in enumerate(head) if LABEL.fullmatch(h)]
@@ -107,6 +113,9 @@ def columns(rows, year):
     if not labels:
         return None
     years = [YEAR.search(v) for v in top]
+    if second and not any(years) and any(YEAR.search(v) for v in rows[1]):
+        years = [YEAR.search(v) for v in rows[1]]
+        lower = head
     shares = []
     combined = []
     for j, h in enumerate(lower):
@@ -114,25 +123,31 @@ def columns(rows, year):
             continue
         if any(years) and (not years[j] or years[j][0] != year):
             continue
+        if not second and years[j]:
+            h = re.sub(r"20\d{2}(?:년도?)?|제\d+기", "", h)
         if RATIO.fullmatch(h) and (
-            any("매출" in k for k in lower) or h.startswith("매출")
+            any("매출" in k for k in lower + head) or h.startswith("매출")
         ):
             shares.append((j, True))
         elif not second and (
-            years[j] or "매출액비율" in h or "매출액비중" in h or h == "매출액"
+            (years[j] and not h) or "매출액비율" in h or "매출액비중" in h or h == "매출액"
         ):
             combined.append((j, False))
     shares = shares or combined
     return labels, shares[0] if len(shares) == 1 else None, 2 if second else 1
 
 
-def product_table(rows, year):
+def product_table(rows, year, caption="", note="", evidence=None, comparative=True):
     if len(rows) < 2:
         return
     # A unit caption can be inside the same table. A fiscal term can
     # also occupy a separate row between the years and metric names.
-    if len(rows) > 2 and len(set(rows[0])) == 1 and "단위" in rows[0][0]:
+    if len(rows) > 2 and "단위" in " ".join(rows[0]) and not any(
+        LABEL.fullmatch(norm(v)) or norm(v) == "구분" for v in rows[0]
+    ):
+        caption += " " + " ".join(dict.fromkeys(rows[0]))
         rows = rows[1:]
+    original = rows
     if (
         len(rows) > 3
         and len(rows[1]) == len(rows[0])
@@ -146,12 +161,18 @@ def product_table(rows, year):
     if not spec:
         return
     labels, share, start = spec
+    depth = start + len(original) - len(rows)
+    if evidence is not None:
+        sales, items = amounts.evidence(
+            original, labels, depth, year, caption, note, norm, comparative
+        )
+        evidence["sales"] = sales
     if any("주요사업내용" in norm(v) for v in rows[0]) and all(
         norm(rows[0][j]) == "구분" for j in labels
     ):
         return  # Company or segment classifications cannot establish a new product.
     prior_share = None
-    if share and any(YEAR.search(v) for v in rows[0]):
+    if share and any(YEAR.search(v) for row in rows[:start] for v in row):
         prev = columns(rows, str(int(year) - 1))
         if prev:
             prior_share = prev[1]
@@ -193,6 +214,9 @@ def product_table(rows, year):
             if prior_share
             else None,
         }
+    if evidence is not None:
+        for k, entry in entries.items():
+            entry["sales"] = items.get(k, {})
     if not entries:
         return
     if not valid or not 99.5 <= sum(values) <= 100.5:
@@ -201,7 +225,7 @@ def product_table(rows, year):
     return (tuple(norm(rows[0][j]) for j in labels), entries)
 
 
-def tables(page, year):
+def tables(page, year, comparative=True):
     markers = list(HEADING.finditer(page))
     for i, m in enumerate(markers):
         title = re.sub(r"\s+", "", clean(m[1]))
@@ -214,25 +238,39 @@ def tables(page, year):
         ]
         end = 0
         context = ""
-        for n, match in enumerate(
-            re.finditer(r"<table\b[^>]*>.*?</table>", part, re.I | re.S), 1
-        ):
-            context = (context + " " + clean(part[end : match.start()])).strip()[-90:]
+        matches = list(re.finditer(r"<table\b[^>]*>.*?</table>", part, re.I | re.S))
+        unit = ""
+        for n, match in enumerate(matches, 1):
+            gap = clean(part[end : match.start()])
+            context = (context + " " + gap).strip()[-90:]
+            caption = (unit + " " + gap).strip()[-250:]
+            unit = ""
             end = match.end()
             if re.search(r"(?:가격|단가)(?:의)?변동(?:추이|현황)", norm(context[-38:])):
                 continue
             rows = grid(match[0])
+            if rows and len(rows) <= 2 and "단위" in clean(match[0]) and not any(
+                LABEL.fullmatch(norm(cell)) for cell in rows[0]
+            ):
+                unit = (gap + " " + clean(match[0]))[-250:]
+                continue
             if not rows or re.search(
                 "가격|단가|생산능력|점유율|시장규모|원재료|매입", norm("".join(rows[0]))
             ):
                 continue
-            parsed = product_table(rows, year)
+            stop = matches[n].start() if n < len(matches) else len(part)
+            tail = clean(part[end:stop])[:200]
+            note = re.split(r"\s+(?:[가-힣]|\d+)[.)]\s+", tail)[0] if re.match(
+                r"^(?:※|주\s*\d*\)|\(?단\s*위|연결|별도|개별|\*|기준)", tail
+            ) else ""
+            meta = dict(number=n, context=context)
+            parsed = product_table(rows, year, caption, note, meta, comparative)
             if parsed:
-                yield (*parsed, dict(number=n, context=context))
+                yield (*parsed, meta)
 
 
 def compare(before, after, year):
-    old = list(tables(before, str(int(year) - 1)))
+    old = list(tables(before, str(int(year) - 1), comparative=False))
     new = list(tables(after, str(year)))
     if not old or not new:
         raise Skip("품목 표 미확인")
@@ -292,6 +330,8 @@ def compare(before, after, year):
             )
     return dict(
         changes=changes,
+        sales=amounts.compare(left, right, src, dest, norm),
+        sales_version=SALES_VERSION,
         source=src,
         target=dest,
         measured=score[0],
@@ -442,7 +482,7 @@ def run(root, limit, today=None):
             and (row.get("retry_version") != RETRY_VERSION or due(code))
         ),
         key=order,
-    )[: max(1, limit // 4)]
+    )
     # Give changed table parsing rules a bounded chance to revisit past skips.
     recheck = sorted(
         (
@@ -459,11 +499,19 @@ def run(root, limit, today=None):
         ),
         key=order,
     )
-    retry += recheck[: max(0, limit // 4 - len(retry))]
-    targets = (
-        retry
-        + sorted((code for code in ready if code not in retry and due(code)), key=order)
-    )[:limit]
+    # A successful v1 record stays visible until individually upgraded.
+    pending = sorted(
+        (code for code, row in active.items() if not row.get("error")
+         and not row.get("skip") and row.get("sales_version") != SALES_VERSION),
+        key=order,
+    )
+    budget = max(1, limit // 4)
+    upgrades = pending[:max(1, budget // 2)] if limit > 1 or not retry else []
+    failures = retry
+    retry = failures[:budget - len(upgrades)] + upgrades
+    retry += recheck[:budget - len(retry)]
+    rest = sorted((code for code in ready if due(code)), key=order)
+    targets = list(dict.fromkeys(retry + rest + pending + failures + recheck))[:limit]
     print(
         f"사업보고서 전년 비교 {len(targets)}곳 · 우선 재시도 {len(retry)}곳 · 수집된 기업 {len(ready)}곳 · 14번 기록은 유지됩니다.",
         flush=True,
@@ -479,6 +527,7 @@ def run(root, limit, today=None):
             if (
                 old.get("checked")
                 and old.get("retry_version") == RETRY_VERSION
+                and (old.get("skip") or old.get("sales_version") == SALES_VERSION)
                 and all(old.get(k) == v for k, v in filings.items())
             ):
                 return dict(
@@ -494,6 +543,11 @@ def run(root, limit, today=None):
                 meta, checked=str(today), **compare(before, after, meta["period"][:4])
             )
         except Skip as exc:
+            if old.get("changes") is not None and meta.get("rid") and all(
+                meta.get(k) == old.get(k) for k in ("rid", "prev_rid")
+            ):
+                return dict(old, attempt=str(today), retry_version=RETRY_VERSION,
+                            sales_version=SALES_VERSION, sales=[], sales_note=str(exc), error="")
             return dict(meta, checked=str(today), skip=str(exc))
         except b.Missing as exc:
             reason = str(exc)
@@ -522,17 +576,24 @@ def run(root, limit, today=None):
 
     errors = skipped = found = 0
     with ThreadPoolExecutor(max_workers=3) as pool:
-        jobs = {pool.submit(worker, c): c for c in targets}
-        for i, future in enumerate(as_completed(jobs), 1):
-            row = future.result()
-            stored[jobs[future]] = row
-            errors += bool(row.get("error"))
-            skipped += bool(row.get("skip")) and not bool(row.get("error"))
-            found += bool(row.get("changes")) and not bool(row.get("error"))
-            if not i % 5 or i == len(targets):
-                put(root / "business" / "changes.json", stored)
-                print(
-                    f"연간 비교 {i}/{len(targets)} · 변화 {found} · 보류 {skipped} · 오류 {errors}",
-                    flush=True,
-                )
+        for start in range(0, len(targets), 5):
+            batch = targets[start:start + 5]
+            jobs = {pool.submit(worker, c): c for c in batch}
+            transport = 0
+            for future in as_completed(jobs):
+                row = future.result()
+                stored[jobs[future]] = row
+                errors += bool(row.get("error"))
+                transport += row.get("error", "").endswith("연결 실패 또는 시간 초과")
+                skipped += bool(row.get("skip")) and not bool(row.get("error"))
+                found += bool(row.get("changes")) and not bool(row.get("error"))
+            put(root / "business" / "changes.json", stored)
+            i = start + len(batch)
+            print(
+                f"연간 비교 {i}/{len(targets)} · 변화 {found} · 보류 {skipped} · 오류 {errors}",
+                flush=True,
+            )
+            if transport == 5 and i < len(targets):
+                print(f"5곳 연속 연결 실패 · 나머지 {len(targets)-i}곳은 다음 실행에서 이어갑니다.")
+                break
     return 2 if errors else 0
