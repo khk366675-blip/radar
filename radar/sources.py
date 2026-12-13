@@ -7,6 +7,8 @@ import html
 import json
 import re
 import time
+import socket
+import ssl
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -30,6 +32,24 @@ RSS = {
 }
 
 
+class NetworkFailure(RuntimeError):
+    """Expose a safe category, without retaining a URL or exception text."""
+
+    def __init__(self, failure):
+        cause = getattr(failure, "reason", failure)
+        if isinstance(cause, socket.gaierror):
+            self.category = "DNS 오류"
+        elif isinstance(cause, TimeoutError):
+            self.category = "시간 초과"
+        elif isinstance(cause, ssl.SSLError):
+            self.category = "TLS 오류"
+        elif isinstance(cause, ConnectionError):
+            self.category = "연결 끊김"
+        else:
+            self.category = "네트워크 오류"
+        super().__init__("연결 실패 또는 시간 초과")
+
+
 def fetch(url, limit=45000000):
     for attempt in range(2):
         try:
@@ -46,9 +66,9 @@ def fetch(url, limit=45000000):
         except error.HTTPError as ex:
             if ex.code < 500 or attempt:
                 raise RuntimeError(f"HTTP {ex.code}") from None
-        except (OSError, TimeoutError):
+        except (OSError, TimeoutError) as exc:
             if attempt:
-                raise RuntimeError("연결 실패 또는 시간 초과") from None
+                raise NetworkFailure(exc) from None
         time.sleep(1)
 
 

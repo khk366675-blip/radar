@@ -1,10 +1,36 @@
 """Self-contained report panel for DART product comparisons."""
 
 import json
+import re
 
 from .business import read
 from .changes import THRESHOLD, needs_sales_review, snapshot
 from .financials import DART
+
+
+def last_run(root):
+    try:
+        run = read(root / "business" / "changes_last.json")
+    except (ValueError, OSError):
+        return ""
+    fields = ("planned", "attempted", "unseen", "retried", "upgraded",
+              "compared", "skipped", "errors", "xml", "cached")
+    if not isinstance(run, dict) or not all(type(run.get(k)) is int for k in fields):
+        return ""
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", str(run.get("started"))):
+        return ""
+    left = run["planned"] - run["attempted"]
+    note = ""
+    if left:
+        why = "5곳 연속 통신 오류로 중단" if run.get("stopped") else "마지막 저장 기준"
+        note = f"<strong>{why} · {left}곳 미시도</strong>"
+    return (
+        f'<div class="mixrun"><b>최근 15번 처리 · {run["started"]} KST</b> {note}'
+        f'<p>대상 {run["planned"]}곳 중 {run["attempted"]}곳 시도 · 신규 {run["unseen"]}곳'
+        f' · 오류 재시도 {run["retried"]}곳 · 금액 재검토 {run["upgraded"]}곳</p>'
+        f'<small>비교 {run["compared"]}곳 · 보류 {run["skipped"]}곳 · 오류 {run["errors"]}곳'
+        f'　|　OpenDART XML 수신 {run["xml"]}건 · 원문 저장본 재사용 {run["cached"]}건</small></div>'
+    )
 
 
 def panel(root, signals=None):
@@ -88,6 +114,7 @@ def panel(root, signals=None):
             f"<p>마지막 시도일 {latest} · 이날 시도한 {len(recent):,}곳 중 오류 {failed:,}곳"
             f" · 이전 날짜에 남은 오류 {errors - failed:,}곳</p>"
         )
+    summary += last_run(root)
     checked = [r for r in compared if any("delta" in a for a in r.get("sales", []))]
     count = sum("delta" in a for r in checked for a in r["sales"])
     payload = (
@@ -114,6 +141,8 @@ def panel(root, signals=None):
 
 
 STYLE = """<style>
+#changes .mixrun{background:#f1f5f8;padding:12px 14px;border-radius:9px;overflow-wrap:anywhere}
+#changes .mixrun strong{display:block}
 #changes .mixstats,#changes .mixfind,#changes .mixpages{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:14px 0}
 #changes .mixstats span{flex:1 1 170px;background:#eef6f5;padding:12px 16px;border-radius:8px;color:#21555a}
 #changes .mixstats b{float:right;color:#036157}
@@ -234,6 +263,8 @@ function render(){
    if(amounts)add(block,'small',label);
    if(y.risks?.length)add(item,'small','확인할 점 · '+y.risks.join(' · '));
   }
+  const routes=r.error?r.failed_routes:r.annual_routes;
+  if(routes&&Object.keys(routes).length)add(item,'small','원문 경로　'+Object.entries(routes).map(([d,v])=>d+' '+v).join(' / '));
   if(r.error)add(item,'small',r.error+(r.checked?' · 이전 확인 '+r.checked:''));
   if(r.skip)add(item,'small',r.skip);
   if(r.skip)continue;

@@ -7,13 +7,14 @@ import json
 import os
 import re
 import time
+from threading import Event
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from urllib.parse import urlencode
 
-from . import amounts, business as b
+from . import amounts, annual, business as b
 from .contracts import clean, decode
 from .customs import put
 
@@ -392,6 +393,10 @@ def request_stage(stage, fn, *args):
     for attempt in range(2):
         try:
             return fn(*args)
+        except b.sources.NetworkFailure as exc:
+            # sources.fetch has already tried twice. Switch route instead
+            # of waiting through two more requests to the same endpoint.
+            raise b.Missing(stage + " · " + exc.category) from None
         except RuntimeError as exc:
             message = str(exc)
             if not re.fullmatch(r"HTTP [0-9]{3}|연결 실패 또는 시간 초과", message):
@@ -476,6 +481,24 @@ def needs_sales_review(row):
     return False
 
 
+def mix_targets(targets, active):
+    """Interleave the selected groups without changing the allocation."""
+    reviews, retries, regular = [], [], []
+    for code in targets:
+        row = active.get(code, {})
+        if row.get("error"):
+            retries.append(code)
+        elif row and needs_sales_review(row) and not row.get("skip"):
+            reviews.append(code)
+        else:
+            regular.append(code)
+    # Spread old network failures across independent five-issuer checkpoints.
+    queued = []
+    for group, rank in ((regular, 0), (reviews, 1), (retries, 2)):
+        queued.extend((i / len(group), rank, code) for i, code in enumerate(group))
+    return [code for _, _, code in sorted(queued)]
+
+
 def run(root, limit, today=None):
     today = today or datetime.now(b.sources.KST).date()
     key = os.getenv("DART_API_KEY", "").strip()
@@ -534,15 +557,21 @@ def run(root, limit, today=None):
     retry += recheck[:budget - len(retry)]
     rest = sorted((code for code in ready if due(code)), key=order)
     targets = list(dict.fromkeys(retry + rest + pending + failures + recheck))[:limit]
+    targets = mix_targets(targets, active)
     print(
         f"사업보고서 전년 비교 {len(targets)}곳 · 우선 재시도 {len(retry)}곳 · 수집된 기업 {len(ready)}곳 · 14번 기록은 유지됩니다.",
         flush=True,
     )
 
+    prefer_archive = Event()
+    xml_paused = Event()
+
     def worker(code):
         time.sleep(0.35)
         old = active.get(code, {})
-        meta = dict(ready[code], attempt=str(today), retry_version=RETRY_VERSION)
+        trace = {}
+        meta = dict(ready[code], attempt=str(today), retry_version=RETRY_VERSION,
+                    annual_routes=trace)
         try:
             filings = request_stage("목록", pair, code, meta["corp"], key, today)
             meta.update(filings)
@@ -555,12 +584,26 @@ def run(root, limit, today=None):
                 return dict(
                     old, attempt=str(today), checked=str(today), error="", failed={}
                 )
-            meta["prev_body_rid"], before = load_report(
-                meta["prev_rid"], meta["corp"], meta["prev_period"]
+            # When the viewer was unreachable, try the official archive
+            # first. Never substitute another issuer or historical receipt.
+            prior_error = old.get("error", "")
+            prefer = prefer_archive.is_set() or (
+                annual.is_transport(prior_error) and "목록" not in prior_error
             )
-            meta["body_rid"], after = load_report(
-                meta["rid"], meta["corp"], meta["period"]
+            meta["prev_body_rid"], before = annual.acquire(
+                root, key, meta["prev_rid"], meta["corp"], meta["prev_period"],
+                load_report, prefer, trace, xml_paused,
             )
+            first = trace[meta["prev_period"]]
+            if not prefer and first == annual.XML:
+                prefer_archive.set()
+            prefer = first.startswith(annual.XML) or prefer_archive.is_set()
+            meta["body_rid"], after = annual.acquire(
+                root, key, meta["rid"], meta["corp"], meta["period"],
+                load_report, prefer, trace, xml_paused,
+            )
+            if not prefer and trace[meta["period"]] == annual.XML:
+                prefer_archive.set()
             return dict(
                 meta, checked=str(today),
                 **compare(before, after, meta["period"][:4], int(meta["period"][5:]))
@@ -570,7 +613,8 @@ def run(root, limit, today=None):
                 meta.get(k) == old.get(k) for k in ("rid", "prev_rid")
             ):
                 return dict(old, attempt=str(today), retry_version=RETRY_VERSION,
-                            sales_version=SALES_VERSION, sales=[], sales_note=str(exc), error="")
+                            sales_version=SALES_VERSION, sales=[], sales_note=str(exc),
+                            annual_routes=trace, error="")
             return dict(meta, checked=str(today), skip=str(exc))
         except b.Missing as exc:
             reason = str(exc)
@@ -595,9 +639,13 @@ def run(root, limit, today=None):
             error=reason,
             retry_version=RETRY_VERSION,
             failed=failed,
+            failed_routes=trace,
         )
 
     errors = skipped = found = 0
+    started = datetime.now(b.sources.KST).strftime("%Y-%m-%d %H:%M:%S")
+    retried = upgraded = unseen = 0
+    archive_count = cache_count = 0
     with ThreadPoolExecutor(max_workers=3) as pool:
         for start in range(0, len(targets), 5):
             batch = targets[start:start + 5]
@@ -605,18 +653,43 @@ def run(root, limit, today=None):
             transport = 0
             for future in as_completed(jobs):
                 row = future.result()
-                stored[jobs[future]] = row
+                code = jobs[future]
+                old = active.get(code, {})
+                unseen += not old
+                retried += bool(old.get("error"))
+                upgraded += bool(old and not old.get("error") and not old.get("skip")
+                                 and needs_sales_review(old))
+                if row.get("error"):
+                    routes = row.get("failed_routes", {})
+                elif row.get("annual_routes") is old.get("annual_routes"):
+                    routes = {}
+                else:
+                    routes = row.get("annual_routes", {})
+                archive_count += sum(v.startswith(annual.XML) and "저장본" not in v
+                                     for v in routes.values())
+                cache_count += sum("저장본" in v for v in routes.values())
+                stored[code] = row
                 errors += bool(row.get("error"))
-                transport += row.get("error", "").endswith("연결 실패 또는 시간 초과")
+                transport += annual.is_transport(row.get("error", ""))
                 skipped += bool(row.get("skip")) and not bool(row.get("error"))
                 found += bool(row.get("changes")) and not bool(row.get("error"))
             put(root / "business" / "changes.json", stored)
             i = start + len(batch)
+            stopped = transport == 5 and i < len(targets)
+            stats = dict(started=started, planned=len(targets), attempted=i,
+                         unseen=unseen, retried=retried, upgraded=upgraded,
+                         compared=i-errors-skipped, errors=errors, skipped=skipped,
+                         xml=archive_count, cached=cache_count, stopped=stopped)
+            try:
+                put(root / "business" / "changes_last.json", stats)
+            except OSError:
+                print("실행 통계 저장 실패 · 비교 결과는 저장했습니다.")
             print(
-                f"연간 비교 {i}/{len(targets)} · 변화 {found} · 보류 {skipped} · 오류 {errors}",
+                f"연간 비교 {i}/{len(targets)} · 변화 {found} · 보류 {skipped} · 오류 {errors} "
+                f"· XML {archive_count}건 · 저장본 {cache_count}건",
                 flush=True,
             )
-            if transport == 5 and i < len(targets):
+            if stopped:
                 print(f"5곳 연속 연결 실패 · 나머지 {len(targets)-i}곳은 다음 실행에서 이어갑니다.")
                 break
     return 2 if errors else 0
