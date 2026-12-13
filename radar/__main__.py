@@ -25,6 +25,7 @@ def main():
             "customs",
             "business",
             "changes",
+            "interim",
         ],
     )
     p.add_argument("--data", type=Path, default=Path("data"))
@@ -116,6 +117,14 @@ def main():
                 rc = 2
         except Exception as ex:
             print("연간 비교 중단 · 14번 자료 유지", type(ex).__name__)
+            rc = 2
+    if args.mode == "interim":
+        from . import continuity
+        keys.configure(False)
+        try:
+            rc = continuity.resume(root, args.limit)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print("분기 대조 중단 · 연간 결과 유지 ·", type(exc).__name__)
             rc = 2
     if args.mode in {"market", "focus"}:
         if args.mode == "market":

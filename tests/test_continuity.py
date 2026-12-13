@@ -15,7 +15,7 @@ RIDS = ["20250813000001", "20251112000002", "20260811000003", "20261112000004"]
 
 
 def form(period, value, total, label="주력품목"):
-    header = period[:4]+"년 "+("반기" if period[-1] == "2" else "3분기")
+    header = period[:4]+"년 "+{"1":"1분기", "2":"반기", "3":"3분기"}[period[-1]]
     share = value*100/total
     return page(f"""
         <tr><th rowspan="2">품목</th><th colspan="2">{header}</th>
@@ -150,3 +150,35 @@ class ContinuityTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 1)
             self.q["y_rev"] += 1
             self.assertNotEqual(ct.identity(self.row, self.q), result["id"])
+
+    def test_shared_template_limited_to_listed_third_quarter(self):
+        xml = document().replace("11011", "11013").replace("사 업 보 고 서", "분기보고서")
+        for period in (None, "2026Q1", "2026Q2"):
+            with self.assertRaises(business.Missing):
+                annual.section(xml, CORP, "11014", listed_period=period)
+        self.assertIn("주요 제품", annual.section(xml, CORP, "11014", listed_period="2026Q3"))
+        with self.assertRaises(business.Missing):
+            annual.section(xml, "12340000", "11014", listed_period="2026Q3")
+        self.pages["2026Q3"] = form("2026Q1", 250, 1700)
+        with self.assertRaises(ct.Hold):
+            self.item()
+
+    def test_interim_resume_skips_annual_and_protects_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                changes, "snapshot", return_value=({}, {}, {CODE: self.row})), patch.object(
+                business.sources, "fetch", return_value=data(*self.listing)), patch.object(
+                ct, "read_page", side_effect=[self.pages["2025Q2"], business.Missing("SECRET")]) as read, patch.dict(
+                ct.os.environ, DART_API_KEY="SECRET"), patch.object(changes, "pair") as pair:
+            root = Path(tmp)
+            (root/"business").mkdir()
+            ct.put(root/"market.json", self.market)
+            path = root/"business"/"continuity.json"
+            ct.put(path, {CODE: dict(id=ct.identity(self.row, self.q), asof=str(CUTOFF),
+                                    error="Missing", attempt=str(CUTOFF))})
+            self.assertEqual(ct.run(root, "SECRET", CUTOFF, 15), 2)
+            self.assertEqual(ct.run(root, "SECRET", CUTOFF, 15), 0)
+            saved = path.read_text("utf8")
+            self.assertIn("2025Q3 원문", saved)
+            self.assertNotIn("SECRET", saved)
+            self.assertEqual(read.call_count, 2)
+            pair.assert_not_called()

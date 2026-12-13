@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 import time
-from datetime import date, timedelta
+from datetime import date, datetime
 from urllib.parse import urlencode
 
 from . import amounts, annual, business, changes, financials
@@ -115,7 +117,7 @@ def read_page(root, key, rid, corp, period):
     if saved and saved[0] == rid and saved[2] == annual.XML:
         return saved[1]
     time.sleep(0.25)
-    _, page = annual.download(key, rid, corp, financials.REPORT[period[-1]])
+    _, page = annual.download(key, rid, corp, financials.REPORT[period[-1]], listed_period=period)
     annual.save_cache(path, token, rid, page, annual.XML)
     return page
 
@@ -271,7 +273,8 @@ def reconcile(row, q, pages):
 def run(root, key, today, limit):
     market = business.read(root / "market.json")
     if not market.get("rows") or not market.get("asof") or limit <= 0:
-        return
+        print("분기 실적 자료가 없습니다. 11번에서 먼저 수집하세요.")
+        return 0
     cutoff = min(today, date.fromisoformat(market["asof"]))
     path = root / "business" / "continuity.json"
     store = business.read(path)
@@ -286,35 +289,78 @@ def run(root, key, today, limit):
             continue
         token = identity(row, q)
         prev = store.get(code, {})
-        same = prev.get("id") == token
+        retry = prev.get("error") and prev.get("retry_version") != 2
+        same = prev.get("id") == token and not retry
         if same and prev.get("asof") == str(cutoff) and (
                 not prev.get("error") or prev.get("attempt") == str(today)):
             continue
-        queue.append((prev.get("attempt", ""), code, token, q))
+        queue.append(((not retry, prev.get("attempt", "")), code, token, q))
     if not queue:
-        return
-    print(f"품목 분기 대조 · {min(len(queue), limit)}곳 · 연간 조회와 별도", flush=True)
-    errors = 0
-    for _, code, token, q in sorted(queue)[:limit]:
+        print("대기 중인 분기 대조가 없습니다. 이미 처리한 원문은 다시 받지 않습니다.")
+        return 0
+    selected = sorted(queue)[:limit]
+    print(f"품목 분기 대조 · {len(selected)}곳 · 연간 조회와 별도", flush=True)
+    clock = time.monotonic()
+
+    def worker(task):
+        _, code, token, q = task
         row = active[code]
-        result = dict(id=token, attempt=str(today), asof=str(cutoff))
+        result = dict(id=token, attempt=str(today), asof=str(cutoff), retry_version=2)
+        stage = "공시 목록"
         try:
             links = receipts(code, row["corp"], q, key, cutoff)
             result["links"] = links
-            pages = {p: read_page(root, key, rid, row["corp"], p) for p, rid in links.items()}
+            pages = {}
+            for period, rid in links.items():
+                stage = period + " 원문"
+                pages[period] = read_page(root, key, rid, row["corp"], period)
+            stage = "품목 검산"
             result.update(reconcile(row, q, pages))
         except Hold as exc:
             result["hold"] = str(exc)
         except Exception as exc:
-            # Never persist a network exception message or request URL.
-            result["error"] = "분기 원문 조회 오류 · " + type(exc).__name__
-            if isinstance(exc, business.Missing) and re.fullmatch(r"응답 \d{3}", str(exc)):
-                result["error"] = str(exc)
-            errors += 1
-        store[code] = result
-        put(path, store)
-        print(row["name"], result.get("hold") or result.get("error")
-              or f'{len(result["items"])}품목 검증', flush=True)
-        if errors >= 3 or result.get("error") in {"응답 010", "응답 011", "응답 012", "응답 020"}:
-            print("분기 원문 추가 요청 중단 · 연간 비교 결과 유지")
-            break
+            # Only locally defined error labels can reach the report.
+            reason = type(exc).__name__
+            if isinstance(exc, business.Missing) and re.fullmatch(
+                r"응답 (?:\d{3}|형식 확인)|HTTP \d{3}|분기보고서 (?:서식|유형) 확인|반기보고서 (?:서식|유형) 확인"
+                r"|법인코드 불일치|원본 (?:하위 목차 미확인|인코딩 확인|형식 확인|파일 크기 확인)"
+                r"|접수번호 원본 파일 미확인|사업의 내용 원본 구분 불가|압축파일 확인|정기공시 목록 확인"
+                r"|DNS 오류|네트워크 오류|시간 초과|연결 끊김|TLS 오류|통신 오류|응답 확인 필요", str(exc)
+            ):
+                reason = str(exc)
+            result["error"] = stage + " · " + reason
+        return code, result
+
+    errors = done = verified = held = 0
+    stopped = False
+    # At most three issuers in flight. Only the main thread writes the
+    # checkpoint, and each issuer still processes its filings in order.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for start in range(0, len(selected), 3):
+            tasks = [pool.submit(worker, t) for t in selected[start:start+3]]
+            for job in as_completed(tasks):
+                code, result = job.result()
+                store[code] = result
+                put(path, store)
+                done += 1
+                errors += int("error" in result)
+                held += int("hold" in result)
+                verified += int("items" in result)
+                stopped |= bool(re.search(r"(?:응답 01[012]|응답 020|HTTP 429)$", result.get("error", "")))
+                label = result.get("hold") or result.get("error") or f'{len(result["items"])}품목 검증'
+                print(f"분기 {done}/{len(selected)} · {active[code]['name']} · {label}", flush=True)
+            if stopped or errors >= 3:
+                print("분기 원문 추가 요청 중단 · 연간 비교 결과 유지")
+                break
+    print(f"분기 {time.monotonic()-clock:.1f}초 · 검증 {verified}곳 · 보류 {held}곳 · 오류 {errors}곳"
+          f" · 미시도 {len(queue)-done}곳", flush=True)
+    return 2 if errors else 0
+
+
+def resume(root, limit):
+    key = os.getenv("DART_API_KEY", "").strip()
+    if not key:
+        print("2번에서 DART 키를 등록하세요.")
+        return 1
+    today = datetime.now(business.sources.KST).date()
+    return run(root, key, today, min(15, limit)) or 0

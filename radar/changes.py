@@ -862,11 +862,12 @@ def run(root, limit, today=None):
         )
 
     errors = skipped = found = 0
+    clock = time.monotonic()
     started = datetime.now(b.sources.KST).strftime("%Y-%m-%d %H:%M:%S")
     retried = upgraded = unseen = 0
     archive_count = cache_count = 0
     stopped = False
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         for start in range(0, len(targets), 5):
             batch = targets[start:start + 5]
             jobs = {pool.submit(worker, c): c for c in batch}
@@ -896,7 +897,10 @@ def run(root, limit, today=None):
             put(root / "business" / "changes.json", stored)
             i = start + len(batch)
             stopped = transport == 5 and i < len(targets)
+            elapsed = time.monotonic() - clock
+            eta = round(elapsed * (len(targets)-i) / i)
             stats = dict(started=started, planned=len(targets), attempted=i,
+                         elapsed=round(elapsed, 1),
                          unseen=unseen, retried=retried, upgraded=upgraded,
                          compared=i-errors-skipped, errors=errors, skipped=skipped,
                          xml=archive_count, cached=cache_count, stopped=stopped,
@@ -907,7 +911,8 @@ def run(root, limit, today=None):
                 print("실행 통계 저장 실패 · 비교 결과는 저장했습니다.")
             print(
                 f"연간 비교 {i}/{len(targets)} · 변화 {found} · 보류 {skipped} · 오류 {errors} "
-                f"· XML {archive_count}건 · 저장본 {cache_count}건",
+                f"· XML {archive_count}건 · 저장본 {cache_count}건 · {elapsed:.0f}초 경과"
+                + (f" · 연간 예상 잔여 {eta}초" if i < len(targets) and not stopped else ""),
                 flush=True,
             )
             if stopped:
@@ -916,7 +921,9 @@ def run(root, limit, today=None):
     if not stopped and not xml_paused.is_set():
         from . import continuity
         try:
-            continuity.run(root, key, today, min(15, limit))
+            if continuity.run(root, key, today, min(15, limit)):
+                return 2
         except (OSError, ValueError, TypeError, KeyError) as exc:
             print("품목 분기 대조 보류 · 연간 결과 유지 ·", type(exc).__name__)
+            return 2
     return 2 if errors else 0

@@ -48,7 +48,7 @@ def unpack(payload, rid):
             raise b.Missing("원본 인코딩 확인") from None
 
 
-def section(xml, corp, form_code="11011"):
+def section(xml, corp, form_code="11011", *, listed_period=None):
     """Project the requested DART business section into the existing table parser."""
     xml = re.sub(r"<!--.*?-->", "", xml, flags=re.S)
     if re.search(r"<!DOCTYPE|<!ENTITY|<!\[CDATA\[", xml, re.I):
@@ -63,7 +63,14 @@ def section(xml, corp, form_code="11011"):
         raise b.Missing(kind + " 유형 확인")
     form = re.search(r"""\bACODE\s*=\s*["']([^"']+)["']""", names[0][0], re.I)
     if form and form[1] != form_code:
-        raise b.Missing(kind + " 서식 확인")
+        # The financial API's reprt_code and an XML template ID are
+        # different fields. Only a September receipt from a verified list
+        # may use a shared quarterly template. The product parser still
+        # has to verify the period label and reconcile the statement totals.
+        shared = (form_code == "11014" and form[1] == "11013"
+                  and re.fullmatch(r"20\d\dQ3", listed_period or ""))
+        if not shared:
+            raise b.Missing(kind + " 서식 확인")
     if len(issuers) != 1 or not re.search(
         rf"""\bAREGCIK\s*=\s*["']{re.escape(corp)}["']""", issuers[0], re.I
     ):
@@ -91,7 +98,7 @@ def section(xml, corp, form_code="11011"):
     return page
 
 
-def download(key, rid, corp, form_code="11011"):
+def download(key, rid, corp, form_code="11011", *, listed_period=None):
     url = b.API + "document.xml?" + urlencode(dict(crtfc_key=key, rcept_no=rid))
     try:
         payload = b.sources.fetch(url)
@@ -102,7 +109,7 @@ def download(key, rid, corp, form_code="11011"):
         raise b.Missing(safe) from None
     except (ValueError, OSError):
         raise b.Missing("응답 확인 필요") from None
-    return rid, section(unpack(payload, rid), corp, form_code)
+    return rid, section(unpack(payload, rid), corp, form_code, listed_period=listed_period)
 
 
 def read_cache(path, identity):

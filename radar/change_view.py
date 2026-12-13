@@ -21,6 +21,7 @@ def last_run(root):
     if not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", str(run.get("started"))):
         return ""
     left = run["planned"] - run["attempted"]
+    duration = f' · 연간 {run["elapsed"]:.1f}초' if type(run.get("elapsed")) in (int, float) else ""
     note = ""
     if left:
         why = "5곳 연속 통신 오류로 중단" if run.get("stopped") else "마지막 저장 기준"
@@ -28,7 +29,7 @@ def last_run(root):
     if type(run.get("reviewed")) is int and run["reviewed"] > 0:
         note += f'<small>기존 저장 원문 {run["reviewed"]}곳 별도 재검산 · 시도 수에서 제외</small>'
     return (
-        f'<div class="mixrun"><b>최근 15번 처리 · {run["started"]} KST</b> {note}'
+        f'<div class="mixrun"><b>최근 연간 처리 · {run["started"]} KST{duration}</b> {note}'
         f'<p>대상 {run["planned"]}곳 중 {run["attempted"]}곳 시도 · 신규 {run["unseen"]}곳'
         f' · 오류 재시도 {run["retried"]}곳 · 금액 재검토 {run["upgraded"]}곳</p>'
         f'<small>비교 {run["compared"]}곳 · 보류 {run["skipped"]}곳 · 오류 {run["errors"]}곳'
@@ -146,7 +147,7 @@ def panel(root, signals=None):
     waiting = len(tracking)-tracked-held-failed
     followup = ""
     if tracking:
-        followup = (f'<div class="mixrun"><b>품목별 분기 대조　{tracked}곳 · {covered}품목</b>'
+        followup = (f'<div class="mixrun"><b>품목별 분기 대조　{tracked}곳 · {covered}품목　·　16번으로 이어서 확인</b>'
                     f'<small>대상 {len(tracking)}곳 · 보류 {held}곳 · 오류 {failed}곳 · 대기 {waiting}곳</small>'
                     '<p>직전 누적과 최근 단일 분기를 각각 전년 동기와 비교한다. '
                     '전사 두 분기 개선은 두 분기 모두 전년 동기 대비 매출·영업이익률이 상승하고 영업흑자인 경우다.</p></div>')
@@ -342,7 +343,7 @@ function render(){
    }
    if(y.risks?.length)add(item,'small','확인할 점 · '+y.risks.join(' · '));
   }
-  if(r.follow&&!r.follow.items)add(item,'small','품목 분기 대조 · '+(r.follow.hold||r.follow.error||'15번에서 순차 확인'));
+  if(r.follow&&!r.follow.items)add(item,'small','품목 분기 대조 · '+(r.follow.hold||r.follow.error||'15번 또는 16번에서 순차 확인'));
   const routes=r.error?r.failed_routes:r.annual_routes;
   if(routes&&Object.keys(routes).length)add(item,'small','원문 경로　'+Object.entries(routes).map(([d,v])=>d+' '+v).join(' / '));
   if(r.error)add(item,'small',r.error+(r.checked?' · 이전 확인 '+r.checked:''));
