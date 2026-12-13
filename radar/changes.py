@@ -473,7 +473,7 @@ def attachment_body(history, code, corp, period, latest):
         return bodies[-1]
 
 
-def pair(code, corp, key, today, failed_rids=()):
+def pair(code, corp, key, today, failed_rids=(), *, periodic=None):
     params = dict(
         crtfc_key=key,
         corp_code=corp,
@@ -484,7 +484,9 @@ def pair(code, corp, key, today, failed_rids=()):
         last_reprt_at="Y",
         page_count=100,
     )
-    payload = json.loads(b.sources.fetch(b.API + "list.json?" + urlencode(params)))
+    payload = periodic if periodic is not None else json.loads(
+        b.sources.fetch(b.API + "list.json?" + urlencode(params))
+    )
     if (
         payload.get("status") not in {"000", "013"}
         or int(payload.get("total_page") or 0) > 1
@@ -527,6 +529,7 @@ def pair(code, corp, key, today, failed_rids=()):
         except (RuntimeError, ValueError, OSError):
             # Still allow the exact receipt's viewer to resolve its parent.
             return result
+        b.check_status(history)
         for prefix, period in (("", this), ("prev_", last)):
             rid = by_period[period]
             if rid in attachments:
@@ -699,6 +702,92 @@ def mix_targets(targets, active):
     return [code for _, _, code in sorted(queued)]
 
 
+def compare_company(root, code, identity, old, key, today, prefer_archive, xml_paused,
+                    periodic=None):
+    """Compare one issuer. The caller owns scheduling and durable writes."""
+    trace = {}
+    meta = dict(identity, attempt=str(today), retry_version=RETRY_VERSION,
+                annual_routes=trace)
+    try:
+        retry_ids = ()
+        if "응답 014" in old.get("error", ""):
+            failed = old.get("failed", {})
+            retry_ids = ((failed.get("prev_rid"), failed.get("rid")),)
+        if periodic is None:
+            filings = request_stage("목록", pair, code, meta["corp"], key, today, *retry_ids)
+        else:
+            filings = pair(code, meta["corp"], key, today, *retry_ids, periodic=periodic)
+        meta.update(filings)
+        if (
+            old.get("checked")
+            and old.get("retry_version") == RETRY_VERSION
+            and (old.get("skip") or not needs_sales_review(old))
+            and all(old.get(k) == v for k, v in filings.items())
+            and all(old.get(k) == filings.get(k) for k in ("annual_rid", "prev_annual_rid"))
+        ):
+            return dict(
+                old, attempt=str(today), checked=str(today), error="", failed={}
+            )
+        # When the viewer was unreachable, try the official archive
+        # first. Only follow confirmed annual bodies in the same history.
+        prior_error = old.get("error", "")
+        prefer = prefer_archive.is_set() or (
+            annual.is_transport(prior_error) and "목록" not in prior_error
+        )
+        meta["prev_body_rid"], before = annual.acquire(
+            root, key, meta.get("prev_annual_rid", meta["prev_rid"]), meta["corp"], meta["prev_period"],
+            load_report, prefer, trace, xml_paused,
+        )
+        first = trace[meta["prev_period"]]
+        if not prefer and first == annual.XML:
+            prefer_archive.set()
+        prefer = first.startswith(annual.XML) or prefer_archive.is_set()
+        meta["body_rid"], after = annual.acquire(
+            root, key, meta.get("annual_rid", meta["rid"]), meta["corp"], meta["period"],
+            load_report, prefer, trace, xml_paused,
+        )
+        if not prefer and trace[meta["period"]] == annual.XML:
+            prefer_archive.set()
+        return dict(
+            meta, checked=str(today),
+            **compare(before, after, meta["period"][:4], int(meta["period"][5:]))
+        )
+    except Skip as exc:
+        if old.get("changes") is not None and meta.get("rid") and all(
+            meta.get(k) == old.get(k) for k in ("rid", "prev_rid")
+        ):
+            return dict(old, attempt=str(today), retry_version=RETRY_VERSION,
+                        sales_version=SALES_VERSION, sales=[], sales_note=str(exc),
+                        annual_routes=trace, error="")
+        return dict(meta, checked=str(today), skip=str(exc))
+    except b.Missing as exc:
+        reason = str(exc)
+    except Exception as exc:
+        reason = "조회 오류 · " + type(exc).__name__
+    # Preserve last good data and store failed receipt IDs separately.
+    failed = {
+        k: meta[k]
+        for k in (
+            "rid",
+            "prev_rid",
+            "period",
+            "prev_period",
+            "body_rid",
+            "prev_body_rid", "annual_rid", "prev_annual_rid",
+        )
+        if k in meta
+    }
+    return dict(
+        old or identity,
+        attempt=str(today),
+        error=reason,
+        retry_version=RETRY_VERSION,
+        failed=failed,
+        failed_routes=trace,
+        history_checked=True, history_version=2,
+    )
+
+
 def run(root, limit, today=None):
     today = today or datetime.now(b.sources.KST).date()
     key = os.getenv("DART_API_KEY", "").strip()
@@ -781,85 +870,8 @@ def run(root, limit, today=None):
 
     def worker(code):
         time.sleep(0.35)
-        old = active.get(code, {})
-        trace = {}
-        meta = dict(ready[code], attempt=str(today), retry_version=RETRY_VERSION,
-                    annual_routes=trace)
-        try:
-            retry_ids = ()
-            if "응답 014" in old.get("error", ""):
-                failed = old.get("failed", {})
-                retry_ids = ((failed.get("prev_rid"), failed.get("rid")),)
-            filings = request_stage("목록", pair, code, meta["corp"], key, today, *retry_ids)
-            meta.update(filings)
-            if (
-                old.get("checked")
-                and old.get("retry_version") == RETRY_VERSION
-                and (old.get("skip") or not needs_sales_review(old))
-                and all(old.get(k) == v for k, v in filings.items())
-                and all(old.get(k) == filings.get(k) for k in ("annual_rid", "prev_annual_rid"))
-            ):
-                return dict(
-                    old, attempt=str(today), checked=str(today), error="", failed={}
-                )
-            # When the viewer was unreachable, try the official archive
-            # first. Only follow confirmed annual bodies in the same history.
-            prior_error = old.get("error", "")
-            prefer = prefer_archive.is_set() or (
-                annual.is_transport(prior_error) and "목록" not in prior_error
-            )
-            meta["prev_body_rid"], before = annual.acquire(
-                root, key, meta.get("prev_annual_rid", meta["prev_rid"]), meta["corp"], meta["prev_period"],
-                load_report, prefer, trace, xml_paused,
-            )
-            first = trace[meta["prev_period"]]
-            if not prefer and first == annual.XML:
-                prefer_archive.set()
-            prefer = first.startswith(annual.XML) or prefer_archive.is_set()
-            meta["body_rid"], after = annual.acquire(
-                root, key, meta.get("annual_rid", meta["rid"]), meta["corp"], meta["period"],
-                load_report, prefer, trace, xml_paused,
-            )
-            if not prefer and trace[meta["period"]] == annual.XML:
-                prefer_archive.set()
-            return dict(
-                meta, checked=str(today),
-                **compare(before, after, meta["period"][:4], int(meta["period"][5:]))
-            )
-        except Skip as exc:
-            if old.get("changes") is not None and meta.get("rid") and all(
-                meta.get(k) == old.get(k) for k in ("rid", "prev_rid")
-            ):
-                return dict(old, attempt=str(today), retry_version=RETRY_VERSION,
-                            sales_version=SALES_VERSION, sales=[], sales_note=str(exc),
-                            annual_routes=trace, error="")
-            return dict(meta, checked=str(today), skip=str(exc))
-        except b.Missing as exc:
-            reason = str(exc)
-        except Exception as exc:
-            reason = "조회 오류 · " + type(exc).__name__
-        # Preserve last good data and store failed receipt IDs separately.
-        failed = {
-            k: meta[k]
-            for k in (
-                "rid",
-                "prev_rid",
-                "period",
-                "prev_period",
-                "body_rid",
-                "prev_body_rid", "annual_rid", "prev_annual_rid",
-            )
-            if k in meta
-        }
-        return dict(
-            old or ready[code],
-            attempt=str(today),
-            error=reason,
-            retry_version=RETRY_VERSION,
-            failed=failed,
-            failed_routes=trace,
-            history_checked=True, history_version=2,
-        )
+        return compare_company(root, code, ready[code], active.get(code, {}),
+                               key, today, prefer_archive, xml_paused)
 
     errors = skipped = found = 0
     clock = time.monotonic()

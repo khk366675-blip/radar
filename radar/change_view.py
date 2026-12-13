@@ -29,7 +29,7 @@ def last_run(root):
     if type(run.get("reviewed")) is int and run["reviewed"] > 0:
         note += f'<small>기존 저장 원문 {run["reviewed"]}곳 별도 재검산 · 시도 수에서 제외</small>'
     return (
-        f'<div class="mixrun"><b>최근 연간 처리 · {run["started"]} KST{duration}</b> {note}'
+        f'<div class="mixrun"><b>최근 15번 방식 연간 처리 · {run["started"]} KST{duration}</b> {note}'
         f'<p>대상 {run["planned"]}곳 중 {run["attempted"]}곳 시도 · 신규 {run["unseen"]}곳'
         f' · 오류 재시도 {run["retried"]}곳 · 금액 재검토 {run["upgraded"]}곳</p>'
         f'<small>비교 {run["compared"]}곳 · 보류 {run["skipped"]}곳 · 오류 {run["errors"]}곳'
@@ -37,10 +37,38 @@ def last_run(root):
     )
 
 
+def auto_summary(root):
+    try:
+        run = read(root / "business" / "auto.json")
+    except (OSError, ValueError):
+        return ""
+    fields = ("planned", "pending", "attempted", "excerpts", "comparisons", "cached", "errors")
+    if (not isinstance(run, dict) or any(type(run.get(k)) is not int or run[k] < 0 for k in fields)
+            or not re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", str(run.get("started")))
+            or not run["attempted"] <= run["planned"] <= run["pending"]
+            or run.get("state") not in ("진행 중", "실행 완료", "일부 미확인", "일시 중단", "사용자 중단", "실행 오류")):
+        return ""
+    left = run["pending"] - run["attempted"]
+    state = "마지막 저장 지점" if run["state"] == "진행 중" else run["state"]
+    progress = ""
+    if run["planned"]:
+        progress = (f'<progress aria-label="이번 자동 수집 시도" style="width:100%;accent-color:#157161" '
+                    f'value="{run["attempted"]}" max="{run["planned"]}"></progress>')
+    return (
+        '<div class="mixrun"><b>최근 자동 수집 · ' + state + '</b>'
+        f'　{run["started"]} KST{progress}'
+        f'<p>사업·연간 {run["attempted"]:,} / {run["planned"]:,}곳 시도 · 미시도 {left:,}곳'
+        f' · 오류 {run["errors"]:,}곳</p>'
+        f'<small>사업 내용 확인 {run["excerpts"]:,}곳 · 연간 비교 {run["comparisons"]:,}곳'
+        f' · 연간 저장본 재사용 {run["cached"]:,}건 · 17번으로 이어서 실행</small></div>'
+    )
+
+
 def panel(root, signals=None):
     ready, _, rows = snapshot(root)
     rows.update(review_cached(root, rows))
     out = '<section id="changes"><h2>사업보고서 품목 변화</h2>'
+    out += auto_summary(root)
     if not rows:
         return (
             out

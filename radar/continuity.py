@@ -82,6 +82,7 @@ def receipts(code, corp, q, key, cutoff):
                   bgn_de=f"{int(q['q'][:4])-1}0101", end_de=cutoff.strftime("%Y%m%d"),
                   page_count=100)
     payload = json.loads(business.sources.fetch(financials.API+"list.json?"+urlencode(params)))
+    business.check_status(payload)
     if (payload.get("status") != "000" or str(payload.get("total_page", 1)) != "1"
             or str(payload.get("total_count", len(payload.get("list", [])))) != str(len(payload.get("list", [])))):
         raise business.Missing("정기공시 목록 확인")
@@ -270,7 +271,7 @@ def reconcile(row, q, pages):
     return dict(items=items, tables=tables)
 
 
-def run(root, key, today, limit):
+def run(root, key, today, limit, *, paused=None):
     market = business.read(root / "market.json")
     if not market.get("rows") or not market.get("asof") or limit <= 0:
         print("분기 실적 자료가 없습니다. 11번에서 먼저 수집하세요.")
@@ -321,6 +322,10 @@ def run(root, key, today, limit):
         except Exception as exc:
             # Only locally defined error labels can reach the report.
             reason = type(exc).__name__
+            if isinstance(exc, business.sources.NetworkFailure):
+                reason = exc.category
+            if isinstance(exc, RuntimeError) and str(exc) == "HTTP 429":
+                reason = "HTTP 429"
             if isinstance(exc, business.Missing) and re.fullmatch(
                 r"응답 (?:\d{3}|형식 확인)|HTTP \d{3}|분기보고서 (?:서식|유형) 확인|반기보고서 (?:서식|유형) 확인"
                 r"|법인코드 불일치|원본 (?:하위 목차 미확인|인코딩 확인|형식 확인|파일 크기 확인)"
@@ -338,18 +343,30 @@ def run(root, key, today, limit):
     with ThreadPoolExecutor(max_workers=3) as pool:
         for start in range(0, len(selected), 3):
             tasks = [pool.submit(worker, t) for t in selected[start:start+3]]
+            outages = 0
             for job in as_completed(tasks):
                 code, result = job.result()
+                message = result.get("error", "")
+                blocked = bool(re.search(r"(?:응답 01[012]|응답 020|HTTP 429)$", message))
+                stopped |= blocked
+                outages += int(annual.is_transport(message))
+                if paused is not None and blocked:
+                    # A quota failure isn't a completed check. Preserve the prior row.
+                    paused.set()
+                    errors += 1
+                    print("분기 대조 중단 ·", message, flush=True)
+                    continue
                 store[code] = result
                 put(path, store)
                 done += 1
                 errors += int("error" in result)
                 held += int("hold" in result)
                 verified += int("items" in result)
-                stopped |= bool(re.search(r"(?:응답 01[012]|응답 020|HTTP 429)$", result.get("error", "")))
                 label = result.get("hold") or result.get("error") or f'{len(result["items"])}품목 검증'
                 print(f"분기 {done}/{len(selected)} · {active[code]['name']} · {label}", flush=True)
-            if stopped or errors >= 3:
+            if stopped or (errors >= 3 if paused is None else outages == 3):
+                if paused is not None:
+                    paused.set()
                 print("분기 원문 추가 요청 중단 · 연간 비교 결과 유지")
                 break
     print(f"분기 {time.monotonic()-clock:.1f}초 · 검증 {verified}곳 · 보류 {held}곳 · 오류 {errors}곳"

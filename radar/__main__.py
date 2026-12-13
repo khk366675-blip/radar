@@ -26,6 +26,7 @@ def main():
             "business",
             "changes",
             "interim",
+            "auto",
         ],
     )
     p.add_argument("--data", type=Path, default=Path("data"))
@@ -35,12 +36,15 @@ def main():
     )
     p.add_argument("--refresh-customs", action="store_true", help="관세청 캐시 갱신")
     p.add_argument("--pdf", action="store_true", help="KIND PDF 다운로드 및 중복 검사")
-    p.add_argument("--limit", type=int, default=60, help="사업 내용 수집 기업 수")
+    p.add_argument("--limit", type=int, help="기업 수 (17번 기본 전체, 수동 기본 60)")
     p.add_argument("--quarter", help="예: 2026Q3")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--offline", action="store_true")
     group.add_argument("--refresh", action="store_true")
     args = p.parse_args()
+    auto_limit = args.limit
+    if args.limit is None:
+        args.limit = 60
     if not 1 <= args.limit <= 5000:
         p.error("--limit 범위는 1~5000")
     if not 1 <= args.days <= 31:
@@ -90,7 +94,23 @@ def main():
             rc = 2
         if stats.get("dart", [""])[0] == "정상":
             rc = max(rc, financials.run(root, "market", args.days))
-    if args.mode == "business" or (
+    automated = args.mode == "auto" or (
+        args.mode in ("daily", "keys") and (root / "business" / "auto.json").is_file()
+    )
+    if automated:
+        from . import auto
+        if args.mode == "auto":
+            keys.configure(False)
+        try:
+            status = auto.run(root, auto_limit if args.mode == "auto" else 20)
+            if status == 1 and args.mode == "auto":
+                return 1
+            if status:
+                rc = 2
+        except Exception as exc:
+            print("자동 수집 중단 · 저장 기록 유지 ·", type(exc).__name__)
+            rc = 2
+    if args.mode == "business" or (not automated and
         args.mode in ("daily", "keys") and (root / "business" / "index.json").exists()
     ):
         if args.mode == "business":
@@ -104,7 +124,7 @@ def main():
         except Exception as ex:
             print("사업 내용 수집 중단 · 이전 결과 유지", type(ex).__name__)
             rc = 2
-    if args.mode == "changes" or (
+    if args.mode == "changes" or (not automated and
         args.mode in ("daily", "keys") and (root / "business" / "changes.json").exists()
     ):
         if args.mode == "changes":

@@ -28,7 +28,12 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
-def filing_choices(code, corp, key, today):
+def check_status(response):
+    if isinstance(response, dict) and response.get("status") in {"010", "011", "012", "020"}:
+        raise Missing("응답 " + response["status"])
+
+
+def filing_choices(code, corp, key, today, *, periodic=None):
     params = {
         "crtfc_key": key,
         "corp_code": corp,
@@ -38,12 +43,17 @@ def filing_choices(code, corp, key, today):
         "last_reprt_at": "Y",
         "page_count": 100,
     }
-    response = json.loads(sources.fetch(API + "list.json?" + urlencode(params)))
+    response = periodic if periodic is not None else json.loads(
+        sources.fetch(API + "list.json?" + urlencode(params))
+    )
+    check_status(response)
     if response.get("status") not in {"000", "013"}:
         raise Missing("정기공시 목록 오류")
     choices = {}
     for item in response.get("list") or []:
         if item.get("stock_code") != code or item.get("corp_code") != corp:
+            continue
+        if periodic is not None and item.get("rcept_no", "")[:8] < params["bgn_de"]:
             continue
         match = re.fullmatch(
             r"(?:\[[^\]]+\])*(사업보고서|반기보고서|분기보고서)\((20\d\d[.]\d\d)\)",
@@ -53,7 +63,7 @@ def filing_choices(code, corp, key, today):
             key_type = "annual" if match[1] == "사업보고서" else "interim"
             row = (match[2], item["rcept_no"], match[1])
             choices[key_type] = max(choices.get(key_type, ()), row)
-    if not choices and response.get("list"):
+    if not choices and response.get("list") and periodic is None:
         raise Missing("정기보고서 식별 불가")
     return [
         (choices[k][1], choices[k][2]) for k in ("annual", "interim") if k in choices
@@ -72,6 +82,7 @@ def prospectus_id(code, corp, key, today):
         "page_count": 100,
     }
     response = json.loads(sources.fetch(API + "list.json?" + urlencode(params)))
+    check_status(response)
     if response.get("status") not in {"000", "013"}:
         raise Missing("투자설명서 목록 오류")
     for item in response.get("list") or []:
@@ -289,9 +300,11 @@ def excerpts(page):
     return result
 
 
-def fetch_company(code, corp, key, financial, today, old):
+def fetch_company(code, corp, key, financial, today, old, *, periodic=None, reader=None):
     options = []
-    if key and corp:
+    if periodic is not None:
+        options = filing_choices(code, corp, key, today, periodic=periodic)
+    elif key and corp:
         try:
             options = filing_choices(code, corp, key, today)
         except (Missing, RuntimeError, ValueError):
@@ -326,8 +339,13 @@ def fetch_company(code, corp, key, financial, today, old):
                 return dict(old, via_history=via_history, kind=kind)
             if old.get("rid") and rid < old["rid"] and via_history:
                 raise Missing("과거 보고서로 변경 보류")
-            body_id, url = report_source(rid, corp, kind)
-            data = excerpts(decode(sources.fetch(url)))
+            if reader and kind == "사업보고서" and not via_history:
+                body_id, page = reader(rid)
+                url = DART + body_id
+            else:
+                body_id, url = report_source(rid, corp, kind)
+                page = decode(sources.fetch(url))
+            data = excerpts(page)
             return dict(
                 data,
                 rid=body_id,
@@ -339,7 +357,11 @@ def fetch_company(code, corp, key, financial, today, old):
                 corp=corp,
             )
         except (Missing, RuntimeError) as exc:
-            if i + 1 == len(options) or str(exc) == "법인코드 불일치":
+            if (i + 1 == len(options) or "법인코드 불일치" in str(exc)
+                    or re.search(r"응답 01[012]|응답 020|HTTP 429", str(exc))):
+                raise
+            if old.get("rid") and reader and kind == "사업보고서":
+                # Keep the last good annual excerpt on a failed refresh.
                 raise
     raise Missing("정기보고서 미확인")
 
