@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from urllib.parse import urlencode
 
-from . import amounts, annual, business as b
+from . import amounts, annual, business as b, sales_reference
 from .contracts import clean, decode
 from .customs import put
 
@@ -425,9 +425,14 @@ def compare(before, after, year, month=12):
             changes.append(
                 dict(kind="추가 표기", label=cur["label"], after=cur["value"])
             )
+    sales = amounts.compare(left, right, src, dest, norm)
+    if month == 12:
+        bound = sales_reference.verify(before, after, year, left, right, src, dest)
+        if bound:
+            src, dest, sales = bound
     return dict(
         changes=changes,
-        sales=amounts.compare(left, right, src, dest, norm),
+        sales=sales,
         sales_version=SALES_VERSION,
         source=src,
         target=dest,
@@ -653,13 +658,16 @@ def review_cached(root, rows):
     """Read-only projection of the same two verified receipts. No listing refresh."""
     revised = {}
     for code, row in rows.items():
-        if (row.get("error") or row.get("skip") or not row.get("annual_routes")
-                or not needs_sales_review(row)):
+        if row.get("error") or row.get("skip") or not row.get("annual_routes"):
+            continue
+        upgrade = needs_sales_review(row)
+        if not upgrade and not (sales_reference.candidate(row.get("source", {}))
+                                and sales_reference.candidate(row.get("target", {}))):
             continue
         try:
             corp = row["corp"]
             pages = []
-            for prefix in ("prev_", ""):
+            for prefix in ("", "prev_"):
                 rid = row.get(prefix+"annual_rid") or row[prefix+"rid"]
                 if not re.fullmatch(r"\d{14}", rid) or not re.fullmatch(r"\d{8}", corp):
                     break
@@ -667,13 +675,17 @@ def review_cached(root, rows):
                 data = annual.read_cache(path, [rid, corp, row[prefix+"period"], 1])
                 if not data or data[0] != row[prefix+"body_rid"]:
                     break
-                pages.append(data[1])
+                if not upgrade and not prefix and not sales_reference.locate(data[1], row["period"][:4]):
+                    break
+                pages.insert(0, data[1])
             if len(pages) != 2:
                 continue
             year, month = map(int, row["period"].split("."))
             if row["prev_period"] != f"{year-1}.{month:02}":
                 continue
             result = compare(*pages, year, month)
+            if not upgrade and not result["target"]["sales"].get("reference"):
+                continue
             # A parser upgrade must not silently replace the selected table
             # or remove a previously published change.
             if (all(row[k]["number"] == result[k]["number"] for k in ("source", "target"))

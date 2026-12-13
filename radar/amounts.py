@@ -118,7 +118,8 @@ def metric(headers, year, caption, reported):
     return candidates[0] if len(candidates) == 1 else (None, False)
 
 
-def evidence(rows, labels, start, year, caption, note, norm, comparative, month=12):
+def evidence(rows, labels, start, year, caption, note, norm, comparative, month=12, *,
+             reference_column=None):
     """Inspect the selected table only. Keep aggregate rows out of the item map."""
     headers = [" / ".join(dict.fromkeys(row[j] for row in rows[:start]))
                for j in range(len(rows[0]))]
@@ -152,7 +153,11 @@ def evidence(rows, labels, start, year, caption, note, norm, comparative, month=
         if offset and (not comparative or "current" not in info):
             break
         target = str(int(year) - offset)
-        j, combined = metric(headers, target, caption, year)
+        if reference_column is not None and not offset:
+            j = reference_column
+            combined = compact(headers[j]) != "매출액"
+        else:
+            j, combined = metric(headers, target, caption, year)
         typed_column = False
         if (j is None and typed and not re.search(
                 "누적|예상|계획|목표|전년대비|증감|전망|예측|예산|추정", compact(title))):
@@ -321,3 +326,24 @@ def compare(left, right, src, dest, norm):
         if total_a and total_b:
             row["total_delta"] = total_b["won"] - total_a["won"]
     return rows
+
+
+def divergence(row, item):
+    """Opposite directions within one reconciled table, beyond printed precision."""
+    if row.get("skip") or row.get("error") or "total_delta" not in item or "delta" not in item:
+        return
+    totals = [row.get(k, {}).get("sales", {}).get("current", {}).get("total", {})
+              for k in ("source", "target")]
+    cells = [item.get(k, {}).get("current", {}) for k in ("previous", "current")]
+    for cell, total in zip(cells, totals):
+        if any(type(v.get(k)) is not int for v in (cell, total) for k in ("step", "won")):
+            return
+        if min(cell["step"], total["step"], total["won"]) <= 0 or not 0 <= cell["won"] <= total["won"]:
+            return
+    change, overall = item["delta"], item["total_delta"]
+    if change != cells[1]["won"]-cells[0]["won"] or overall != totals[1]["won"]-totals[0]["won"]:
+        return
+    if (change*overall >= 0 or abs(change)*2 <= sum(v["step"] for v in cells)
+            or abs(overall)*2 <= sum(v["step"] for v in totals)):
+        return
+    return "품목 증가·합계 감소" if change > 0 else "품목 감소·합계 증가"

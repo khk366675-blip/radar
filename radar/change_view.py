@@ -4,7 +4,7 @@ import json
 import re
 
 from .business import read
-from . import continuity
+from . import amounts, continuity
 from .changes import THRESHOLD, needs_sales_review, review_cached, snapshot
 from .financials import DART
 
@@ -128,13 +128,15 @@ def panel(root, signals=None):
                     follow = {"pending": True}
                 else:
                     follow = continuity.review_cached(root, x, q, follow, market["asof"])
+        contrasts = {a["label"]: label for a in x.get("sales", [])
+                     if (label := amounts.divergence(x, a))}
         results.append(
             dict(
                 x,
                 code=code,
                 state=state,
                 signals=(signals or {}).get(code),
-                quarter=quarter, follow=follow,
+                quarter=quarter, follow=follow, contrasts=contrasts,
             )
         )
     results.sort(key=lambda x: (x["state"] != "변화 포착", x["name"], x["code"]))
@@ -189,7 +191,7 @@ def panel(root, signals=None):
                     '<p>직전 누적과 최근 단일 분기를 각각 전년 동기와 비교한다. '
                     '전사 두 분기 개선은 두 분기 모두 전년 동기 대비 매출·영업이익률이 상승하고 영업흑자인 경우다.</p></div>')
         if tracked:
-            followup += ('<div class="turns" role="group" aria-label="전년 동기 대비 품목 매출 방향"></div>'
+            followup += ('<div class="turns quarter-turns" role="group" aria-label="전년 동기 대비 품목 매출 방향"></div>'
                          '<small>직전 누적 → 최근 단일 분기 · 각각 전년 동기 대비 · 전체 검증 품목 기준. '
                          '표시 단위의 오차 범위 안에 있는 증감은 방향 분류에서 제외합니다.</small>')
     payload = (
@@ -204,9 +206,12 @@ def panel(root, signals=None):
 <p>14번 수집 기업 중 {len(ready):,}곳 대상 · 비교 대기 {len(ready) - len(rows):,}곳 · 보류 {len(rows) - done - errors:,}곳 · 조회 오류 {errors:,}곳</p>{summary}
 <div class="mixstats"><span>품목 비교 <b>{done:,}곳</b></span><span>그중 비중 비교 <b>{measured:,}곳</b></span><span>변화 포착 <b>{hits:,}곳</b></span></div>
 <div class="mixstats"><span>품목 매출액 확인 <b>{len(checked):,}곳 · {count:,}품목</b></span><span>전 품목 금액 미확인 <b>{done - len(checked) - pending:,}곳</b></span><span>금액 재검토 대기 <b>{pending:,}곳</b></span></div>
+<div class="mixrun"><b>연간 품목과 표 합계가 반대로 움직인 경우</b>
+<div class="turns split-sales" role="group" aria-label="연간 품목과 표 합계 비교"></div>
+<small>양년 원표 금액과 합계를 검증한 품목만 표시합니다. 표 합계는 해당 표의 범위이며 전사 매출과 다를 수 있습니다. 표시 정밀도 이내의 증감은 제외합니다.</small></div>
 {followup}{extra}<p>추가 표기는 전년 ‘사업의 내용’에서 같은 문구를 찾지 못한 경우다. 명칭 변경이나 분류 조정도 포함될 수 있다. 비중은 해당 표 안에서 {THRESHOLD}%p 이상 변한 항목을 표시한다.</p>
 <details><summary>비교 범위와 해석</summary><p>같은 법인의 결산월이 같은 두 사업보고서에서 주요 제품·서비스 표 한 쌍을 대조한다. 공통 품목이 양쪽에서 각각 절반 이상일 때 비교한다. 표 번호는 해당 절의 단위 표시용 표도 포함한다. 최근 분기 수치는 저장한 전사 실적의 전년 동기 대비 변화이며 특정 제품의 성과로 해석할 수 없다. 양쪽 비중 합계가 각각 99.5~100.5%에 들어와야 비중 변화를 표시한다. 추가 표기의 전년 비중은 0으로 추정하지 않는다.</p><p>품목 금액은 연간 표의 원화 매출액을 직접 대조한 결과다. 표 기준은 전년 원문과 당기 표의 전년 합계·품목 금액을 대조했으나 연결·별도 구분이 명시되지 않은 경우다. 분기 전사 실적은 별도 조건으로만 사용한다. 금액 재검토 대기는 15번에서 순차 처리한다. 동반 상승 필터는 같은 품목의 비중 3%p 이상 상승과 금액 증가를 요구한다. 기준 미충족은 비교한 표에서 표시 조건을 충족한 변화가 없다는 뜻이다. 금액 검증 필터는 비중 변화가 기준에 못 미친 품목까지 포함한다. 기수만 있는 표는 같은 사업 내용의 연도별 매출액 열과 세부 행·합계가 모두 일치할 때만 연결한다. 결과는 기존 발굴 순서에 반영하지 않는다.</p></details>
-<div class="mixfind"><input type="search" aria-label="품목 변화 검색" placeholder="회사·종목코드·품목 검색"><select aria-label="품목 변화 조건"><option>전체 조회</option><option>변화 포착</option><option>품목 분기 · 검증 전체</option><option>품목 분기 · 감소 후 증가</option><option>품목 분기 · 증가 후 감소</option><option>품목 분기 · 두 기간 증가</option><option>품목 분기 · 두 기간 감소</option><option>품목 분기 · 연간 증가 후 지속</option><option>품목 분기 · 연간 증가 후 최근 감소</option><option>품목 분기 · 지속 및 전사 두 분기 개선</option><option>금액 검증 전체</option><option>금액 검증 · 매출 증가</option><option>금액 검증 · 매출 정체 또는 감소</option><option>비중 상승 · 매출 증가</option><option>비중 상승 · 매출 정체 또는 감소</option><option>비중 하락 · 매출 증가</option><option>비중 하락 · 매출 정체 또는 감소</option><option>동반 상승 · 전사 매출·이익률 상승 및 흑자</option><option value="금액 미확인">변화 포착 · 금액 미확인</option><option>금액 재검토 대기</option>{option}<option>추가 표기</option><option>비중 상승</option><option>비중 하락</option><option>기준 미충족</option><option>비교 보류</option><option>조회 오류</option></select><label><input type="checkbox" class="outside"> 기존 단서 밖만</label><output aria-live="polite"></output></div>
+<div class="mixfind"><input type="search" aria-label="품목 변화 검색" placeholder="회사·종목코드·품목 검색"><select aria-label="품목 변화 조건"><option>전체 조회</option><option>변화 포착</option><option>품목 분기 · 검증 전체</option><option>품목 분기 · 감소 후 증가</option><option>품목 분기 · 증가 후 감소</option><option>품목 분기 · 두 기간 증가</option><option>품목 분기 · 두 기간 감소</option><option>품목 분기 · 연간 증가 후 지속</option><option>품목 분기 · 연간 증가 후 최근 감소</option><option>품목 분기 · 지속 및 전사 두 분기 개선</option><option>금액 검증 전체</option><option>금액 검증 · 품목 증가·합계 감소</option><option>금액 검증 · 품목 감소·합계 증가</option><option>금액 검증 · 매출 실적 표 대조</option><option>금액 검증 · 매출 증가</option><option>금액 검증 · 매출 정체 또는 감소</option><option>비중 상승 · 매출 증가</option><option>비중 상승 · 매출 정체 또는 감소</option><option>비중 하락 · 매출 증가</option><option>비중 하락 · 매출 정체 또는 감소</option><option>동반 상승 · 전사 매출·이익률 상승 및 흑자</option><option value="금액 미확인">변화 포착 · 금액 미확인</option><option>금액 재검토 대기</option>{option}<option>추가 표기</option><option>비중 상승</option><option>비중 하락</option><option>기준 미충족</option><option>비교 보류</option><option>조회 오류</option></select><label><input type="checkbox" class="outside"> 기존 단서 밖만</label><output aria-live="polite"></output></div>
 <div class="mixlist"></div>
 <div class="mixpages"><button>이전</button><span></span><button>다음</button></div>
 <script id="mixdata" type="application/json">{payload}</script></section>"""
@@ -282,6 +287,8 @@ function rowMatch(r,x,f){
   if(f==='품목 분기 · 연간 증가 후 최근 감소')return a.delta>0&&t.last.direction==='감소';
   return t.sustained&&(f==='품목 분기 · 연간 증가 후 지속'||(f==='품목 분기 · 지속 및 전사 두 분기 개선'&&r.quarter?.pair?.sustained));
  }
+ if(f==='금액 검증 · 매출 실적 표 대조')return a?.delta!=null&&a.current?.reference_row!=null;
+ if(f==='금액 검증 · 품목 증가·합계 감소'||f==='금액 검증 · 품목 감소·합계 증가')return f==='금액 검증 · '+r.contrasts?.[x.label];
  if(f.startsWith('금액 검증'))return a?.delta!=null&&(f==='금액 검증 전체'||f===(a.delta>0?'금액 검증 · 매출 증가':'금액 검증 · 매출 정체 또는 감소'));
  if(f==='금액 미확인')return !!r.sales_version&&a?.delta==null;
  if(f==='동반 상승 · 전사 매출·이익률 상승 및 흑자'){
@@ -301,6 +308,11 @@ function salesLine(parent,r,x,focus=false){
  if(a?.delta!=null){
   const rate=a.growth==null?'증가율 미산출 · 전년 0원 이하':(a.growth>0?'+':'')+percent(a.growth)+'%';
   add(line,'p',r.prev_period+' → '+r.period+'　'+money(a.before)+' → '+money(a.after)+'　'+won(a.delta)+' ('+rate+')');
+  if(r.contrasts?.[x.label]){
+   const left=r.source.sales.current.total.won,right=r.target.sales.current.total.won;
+   add(line,'b',r.contrasts[x.label]);
+   add(line,'p','표 합계 '+money(left)+' → '+money(right)+' · 해당 품목 제외 증감 '+won(a.total_delta-a.delta));
+  }
   add(line,'small',a.basis+(a.total_delta==null?'':' · 표 합계 증감 '+won(a.total_delta)));
  }else add(line,'small',a?.reason||r.sales_note||(r.sales_version?'전년 동일 품목 미확인':'15번에서 순차 재검토'));
  if(!a)return;
@@ -341,7 +353,15 @@ function salesLine(parent,r,x,focus=false){
   if(c?.detail_share_sum!=null)add(proof,'small','합계 비율 미기재 · 세부 비중 합 '+percent(c.detail_share_sum)+'%');
   if(s.note)add(proof,'small',s.note);
  }
- if(a.current?.prior)add(proof,'small','당기 표 전년 열 '+(a.current.prior.raw||'미기재')+' '+r.target.sales.unit);
+ const ref4=r.target?.sales?.reference;
+ if(ref4&&a.current?.reference_row){
+  add(proof,'b','당기 4. 매출 실적 표 '+ref4.table+' · '+a.current.reference_row+'행');
+  const cells=[a.current.prior,a.current.reference_current];
+  cells.forEach((cell,i)=>add(proof,'small',ref4.headers[i]+' · '+ref4.columns[i]+'열 '+cell.raw+' '+ref4.unit+' · 합계 '+ref4.total_row+'행 '+ref4.totals[i].raw+' '+ref4.unit));
+  add(proof,'small',ref4.caption);
+  if(ref4.note)add(proof,'small',ref4.note);
+ }
+ if(!ref4&&a.current?.prior)add(proof,'small','당기 표 전년 열 '+(a.current.prior.raw||'미기재')+' '+r.target.sales.unit);
  if(a.check)add(proof,'small','전년 원문과 차이 '+won(a.check.difference)+' / 허용 '+won(a.check.tolerance));
 }
 function annualRow(r,a){
@@ -438,10 +458,10 @@ function render(){
   }
  }
 }
-const panel=get('.turns');
-if(panel){
- for(const label of turns.values()){
-  const tag='품목 분기 · '+label;
+function buttons(panel,prefix,labels){
+ if(!panel)return;
+ for(const label of labels){
+  const tag=prefix+label;
   let count=0,issuers=0;
   for(const r of data){
    const n=(r.sales||[]).filter(x=>rowMatch(r,x,tag)).length;
@@ -453,6 +473,8 @@ if(panel){
   shortcuts.push([b,tag]);
  }
 }
+buttons(get('.quarter-turns'),'품목 분기 · ',turns.values());
+buttons(get('.split-sales'),'금액 검증 · ',['품목 증가·합계 감소','품목 감소·합계 증가']);
 field.oninput=outside.onchange=filter.onchange=()=>{page=0;render()};
 for(const [btn,step] of [[back,-1],[next,1]])btn.onclick=()=>{page+=step;render();field.scrollIntoView({block:'start'})};
 render();
