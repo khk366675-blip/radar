@@ -90,7 +90,7 @@ def menu():
     if data is None:
         return
     while True:
-        print("\nRADAR  0.8.2   |   수집 기록", data)
+        print("\nRADAR  0.9.0   |   수집 기록", data)
         print("1  일일 수집                 2  API 키 설정 및 확인")
         print("3  KIND PDF 포함 수집        4  최근 보고서 열기")
         print("5  저장된 키 삭제            6  탐색기에서 보고서 찾기")
@@ -99,7 +99,8 @@ def menu():
         print("11 전 종목 분기 실적 갱신     12  공급계약 기업 실적·현금흐름")
         print("13 관세청 수출만 재시도       14 사업 내용 60개사 이어서 수집")
         print("15 연간 60곳 + 분기 대조      16 분기 대조만 이어서 실행")
-        print("17 전 종목 자동 수집·이어서 실행 (14~16)               0 종료")
+        print("17 전 종목 자동 수집·이어서 실행 (14~16)")
+        print("18 시장 관심도 갱신 (25거래일)                        0 종료")
         choice = input("> ").strip()
         report = data / "report.html"
         if choice in {"0", ""}:
@@ -125,6 +126,7 @@ def menu():
             "15",
             "16",
             "17",
+            "18",
         }:
             continue
         mode = {
@@ -142,6 +144,7 @@ def menu():
             "15": "changes",
             "16": "interim",
             "17": "auto",
+            "18": "attention",
         }[choice]
         command = [
             sys.executable,
@@ -185,6 +188,7 @@ def menu():
             "changes",
             "interim",
             "auto",
+            "attention",
         } and status in {0, 2}:
             show(report)
 

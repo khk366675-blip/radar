@@ -27,6 +27,7 @@ def main():
             "changes",
             "interim",
             "auto",
+            "attention",
         ],
     )
     p.add_argument("--data", type=Path, default=Path("data"))
@@ -94,6 +95,17 @@ def main():
             rc = 2
         if stats.get("dart", [""])[0] == "정상":
             rc = max(rc, financials.run(root, "market", args.days))
+    if args.mode == "attention" or (
+        args.mode in ("daily", "keys") and (root / "attention.json").is_file()
+    ):
+        from . import attention
+        try:
+            if args.mode == "attention":
+                portal = keys.configure(False)
+            rc = max(rc, attention.run(root, portal))
+        except (OSError, ValueError):
+            print("거래 관심도 갱신 실패 · 기존 결과 유지")
+            rc = 2
     automated = args.mode == "auto" or (
         args.mode in ("daily", "keys") and (root / "business" / "auto.json").is_file()
     )

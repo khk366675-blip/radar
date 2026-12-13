@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from html import escape
 from statistics import median
 
+from . import attention_view
 from .business import PROSPECTUS, meaningful, read
 from .contracts import summarize
 from .financials import DART
@@ -184,6 +185,7 @@ def panel(root, trade, dart, details, signals=None):
 <select aria-label="발굴 조건"><option>전체 상장사</option><option>단서 있음</option><option>실적과 공시 동시</option><option>성장 가속</option><option>업종 확산 기준 충족</option><option>흑자 전환</option><option>동반 개선</option><option>공급계약</option><option>시설투자</option><option>실적 미비교</option><option>사업 내용 발췌</option><option>정기보고서 발췌</option><option>분기·반기 보완</option><option>투자설명서 보완</option><option>사업 내용 미조회</option><option>사업 내용 조회 오류</option></select>
 <select aria-label="품목 범위"><option>품목 무관</option><option>기존 품목 후보 밖</option><option>기존 품목 후보</option></select>
 <select aria-label="업종 선택"><option value="">모든 업종</option></select>
+{attention_view.SELECT}
 <button type="button">초기화</button></div>
 <p><output aria-live="polite"></output></p>
 <div class="scroll d-results"><table><thead><tr><th>회사 · 업종</th><th>발굴 단서 · 공시</th><th>매출 증가율 · 이익률 변화</th><th>제품과 매출 근거</th></tr></thead><tbody></tbody></table></div>
@@ -219,7 +221,9 @@ for(const i of [...new Set(data.map(r=>r.industry))].sort((a,b)=>a.localeCompare
 for(const r of data)r.search=norm([r.name,r.code,r.industry,r.kind,r.subject,...r.products,...r.sales,...r.overview,...r.trade].join('|'));
 const both=r=>r.tags.some(s=>['공급계약','시설투자'].includes(s)) && r.tags.some(s=>!['공급계약','시설투자'].includes(s));
 const extracted=r=>r.products.length+r.sales.length+r.overview.length>0;
+""" + attention_view.SCRIPT + """
 function match(r){
+ if(!activityMatch(r))return false;
  if(trade.selectedIndex===1 && r.trade.length || trade.selectedIndex===2 && !r.trade.length)return false;
  if(sector.value && sector.value!==r.industry)return false;
  switch(signal.value){
@@ -249,6 +253,7 @@ function paint(){
  for(const r of list.slice(25*page,25*page+25)){
   const row=body.insertRow(),a=row.insertCell(),b=row.insertCell(),c=row.insertCell(),d=row.insertCell();
   add(a,'b',r.name);add(a,'small',r.market+' '+r.code);add(a,'small',r.industry);
+  activityLine(a,r,false);
   if(r.trade.length)add(a,'small','품목 '+r.trade.join(' · '));
   add(b,'b',r.tags.join(' · ')||'—');
   if(r.subject)add(b,'span',r.subject);
@@ -281,8 +286,9 @@ quick.onclick=()=>{
  input.value='';sector.value='';trade.selectedIndex=1;signal.value='실적과 공시 동시';
  update();pick('.d-fields').scrollIntoView({block:'start'});
 };
+activityFilter.onchange=update;
 input.oninput=signal.onchange=sector.onchange=trade.onchange=update;
-reset.onclick=()=>{input.value='';signal.selectedIndex=trade.selectedIndex=sector.selectedIndex=0;update()};
+reset.onclick=()=>{input.value='';activityFilter.value='';signal.selectedIndex=trade.selectedIndex=sector.selectedIndex=0;update()};
 for(const btn of box.querySelectorAll('.breadth button'))btn.onclick=()=>{
  input.value='';sector.value=btn.textContent;signal.value='업종 확산 기준 충족';trade.selectedIndex=0;
  pick('.breadth').open=false;update();pick('.d-fields').scrollIntoView({block:'start'});

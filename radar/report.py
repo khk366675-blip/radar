@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from html import escape
 from importlib.resources import files
 
-from . import change_view, contracts, customs, discover
+from . import attention_view, change_view, contracts, customs, discover
 from .financial_view import render_finance
 from .research import euro, render
 from .sources import KST, TW
@@ -436,7 +436,7 @@ def report(root, days, sample=False):
         if log
         else "공시 수집 전"
     )
-    s += f"<header><b>RADAR　 /　 0.8.2</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
+    s += f"<header><b>RADAR　 /　 0.9.0</b><h1>산업 변화와 기업 공시</h1>{start} ~ {today}　·　제목 기반 해외 단서 {len(foreign)}건　·　KIND 첨부 {len(kind)}개　·　{dart_summary}</header>"
     if sample:
         s += "<section><b>2026년 12월 12일 고정 예시</b><p>Eurostat 2026년 3분기 자료와 KIND 상장사 주요제품을 연결한 결과입니다. OpenDART와 관세청을 제외했습니다. PC에서 1번을 실행하면 별도의 보고서가 생성됩니다.</p></section>"
     s += (
@@ -445,6 +445,7 @@ def report(root, days, sample=False):
             f'<a href="#{k}">{name}</a>'
             for k, name in [
                 ("state", "수집 상태"),
+                ("attention", "시장 관심도"),
                 ("discover", "전 종목 발굴"),
                 ("changes", "품목 변화"),
                 ("financials", "분기 실적"),
@@ -505,6 +506,7 @@ def report(root, days, sample=False):
     trade_links = {}
     research_html = render(root, today, dart, kind, table, a, trade_links)
     signals = {}
+    s += attention_view.panel(root)
     s += discover.panel(root, trade_links, dart, detail, signals)
     s += change_view.panel(root, signals)
     s += render_finance(root)
