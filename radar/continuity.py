@@ -123,6 +123,66 @@ def read_page(root, key, rid, corp, period):
     return page
 
 
+def period_view(rows, caption, note, period):
+    """Resolve alternative headings only in a receipt-bound quarterly filing.
+
+    This supplies a column label, never a value. The ordinary parser must still
+    reconcile that column to the independently filed cumulative statement.
+    """
+    year, q = period[:4], period[-1]
+    month = 3 * int(q)
+    day = 31 if q == "1" else 30
+    header = list(map(amounts.compact, rows[0]))
+    context = amounts.compact(caption)
+    text = context + amounts.compact(note) + "".join(header)
+    if re.search(r"단독|당분기만|개월|월간|전망|추정|예측|계획|목표|가이던스|직전분기|하반기|[~∼]", text):
+        return
+    # A closing date is not in itself a duration. Only allow one explicit
+    # sales column, a matching period end and the full statement tie-out.
+    dates = re.findall(r"(?<!\d)(20\d\d)(?:년|[./-])0?(\d{1,2})(?:월|[./-])0?(\d{1,2})(?!\d)", context)
+    if any((y, int(m), int(d)) != (year, month, day) for y, m, d in dates):
+        return
+    if dates and not any(amounts.YEAR.search(h) for h in header):
+        cols = [j for j, h in enumerate(header)
+                if re.fullmatch(r"매출액(?:\((?:비율|비중|%)\))?", h)]
+        if (len(cols) != 1 or set(amounts.YEAR.findall(context)) != {year}
+                or re.search(r"분기|반기|개월|전기|전년|누계|제\d+기", text)):
+            return
+        j = cols[0]
+        header[j] = year + "년" + {"1": "1분기", "2": "반기", "3": "3분기"}[q] + header[j]
+        return [header, *rows[1:]], "결산 기준일·누적 합계 대조"
+
+    if re.search("분기|반기", amounts.compact(note)):
+        return
+    current = []
+    for j, h in enumerate(header):
+        years = set(amounts.YEAR.findall(h))
+        if not years or not re.search("분기|반기", h):
+            continue
+        if len(years) != 1:
+            return
+        y = next(iter(years))
+        if y < year:
+            if re.search(r"당분기|당반기", h):
+                return
+            # Exclude explicitly dated prior-year comparator headings from
+            # the current-period selector. Their original columns stay put.
+            header[j] = y + "년비교기간"
+            continue
+        if y != year:
+            return
+        tag = re.sub(r"20\d\d(?:년도?)?|제\d+기|[()\[\]]", "", h)
+        label = {"1": r"(?:1분기|당분기|분기)", "2": r"(?:상반기|반기|당반기|2분기)",
+                 "3": r"(?:3분기|당분기|분기)"}[q]
+        match = re.fullmatch(label + r"(?:누적|누계)?(매출액(?:비율|비중|%)?)?", tag)
+        if not match:
+            return
+        current.append(j)
+        header[j] = year + "년" + {"1": "1분기", "2": "반기", "3": "3분기"}[q] + (match[1] or "")
+    if current and len(current) <= 2 and header != list(map(amounts.compact, rows[0])):
+        return [header, *rows[1:]], "공시 기간·누적 합계 대조"
+
+
 def interim_table(rows, caption, note, period, total, basis):
     """Select a marked interim column, then prove YTD with statement totals."""
     year, q = period[:4], period[-1]
@@ -199,11 +259,23 @@ def interim_table(rows, caption, note, period, total, basis):
 
 
 def extract(page, period, total, basis):
-    found = []
+    found, fallback = [], []
     for grid, cap, note, number, _ in changes.product_grids(page):
         t = interim_table(grid, cap, note, period, total, basis)
+        if not t and len(grid) >= 3:
+            view = period_view(grid, cap, note, period)
+            if view:
+                fallback.append((view, grid, cap, note, number))
         if t:
             found.append(dict(t, table=number))
+    # A date-only subsidiary table must not displace an explicit period
+    # table already reconciled to the issuer's consolidated statement.
+    if not found:
+        for (adjusted, proof), grid, cap, note, number in fallback:
+            t = interim_table(adjusted, cap, note, period, total, basis)
+            if t:
+                found.append(dict(t, table=number, header=grid[0][t["column"]-1],
+                                  proof=proof, caption=cap[-250:]))
     if len(found) != 1:
         raise Hold("누적 기간·표·합계 확인 불가" if not found else "누적 매출 표 중복")
     return found[0]
@@ -269,6 +341,43 @@ def reconcile(row, q, pages):
     for t in tables:
         del t["entries"]
     return dict(items=items, tables=tables)
+
+
+def review_cached(root, row, q, record, asof):
+    """Recheck held periods using the original four receipts, without fetching."""
+    if (not isinstance(record.get("hold"), str) or "누적 기간·표·합계" not in record["hold"]
+            or record.get("items") or record.get("error") or record.get("asof") != asof
+            or record.get("id") != identity(row, q)):
+        return record
+    links = record.get("links")
+    required = periods(q)
+    if not isinstance(links, dict) or set(links) != set(required):
+        return record
+    corp = row["corp"]
+    if (not re.fullmatch(r"\d{8}", corp) or links[q["q"]] != q["rid"]
+            or links[q["prior"]["q"]] != q["prior"]["rid"]):
+        return record
+    pages = {}
+    for period in required:
+        rid = links[period]
+        close = period[:4] + {"1": "0331", "2": "0630", "3": "0930"}[period[-1]]
+        if (not isinstance(rid, str) or not re.fullmatch(r"\d{14}", rid)
+                or not close < rid[:8] <= asof.replace("-", "")):
+            return record
+        path = root / "business" / "interim" / corp / (rid+".json.gz")
+        saved = annual.read_cache(path, [rid, corp, period, 1])
+        if not saved or saved[0] != rid or saved[2] != annual.XML:
+            return record
+        pages[period] = saved[1]
+    if len(set(links.values())) != 4:
+        return record
+    try:
+        result = reconcile(row, q, pages)
+    except (ValueError, KeyError, IndexError, TypeError):
+        return record
+    checked = dict(record, **result, cached_review=True, links={p: links[p] for p in required})
+    del checked["hold"]
+    return checked
 
 
 def run(root, key, today, limit, *, paused=None):

@@ -54,6 +54,63 @@ class ContinuityTests(unittest.TestCase):
     def item(self):
         return ct.reconcile(self.row, self.q, self.pages)["items"]["주력품목"]
 
+    def test_receipt_period_and_prior_comparative_heading(self):
+        original = self.item()
+        self.pages["2026Q2"] = self.pages["2026Q2"].replace("2026년 반기", "2026년 상반기").replace(
+            "2025년", "2025년 상반기")
+        self.pages["2026Q3"] = self.pages["2026Q3"].replace("3분기", "제13기 (당 분 기)")
+        self.assertEqual(self.item(), original)
+        base = self.pages["2026Q3"]
+        for bad in ["당분기 3개월", "2분기", "하반기", "전년당분기", "당분기 단독"]:
+            self.pages["2026Q3"] = base.replace("제13기 (당 분 기)", bad)
+            with self.assertRaises(ct.Hold):
+                self.item()
+
+    def test_date_only_requires_exact_end_and_total(self):
+        base = page("""
+          <tr><th>품목</th><th>매출액</th><th>비율</th></tr>
+          <tr><td>주력품목</td><td>250</td><td>14.71%</td></tr>
+          <tr><td>기타</td><td>1450</td><td>85.29%</td></tr>
+          <tr><td>합계</td><td>1700</td><td>100%</td></tr>
+        """).replace("<table>", "연결 (기준일 2026년 9월 30일) (단위 : 백만원)<table>")
+        self.pages["2026Q3"] = base
+        result = ct.reconcile(self.row, self.q, self.pages)
+        self.assertEqual(result["items"]["주력품목"]["last"]["growth"], -30)
+        self.assertEqual(result["tables"][-1]["header"], "매출액")
+        self.assertIn("기준일", result["tables"][-1]["proof"])
+        for bad in [base.replace("9월", "6월"), base.replace("30일", "29일"),
+                    base.replace("2026년", "2025년"), base.replace("기준일", "예상 기준일"),
+                    base.replace("매출액", "판매량"), base.replace("연결", "별도"),
+                    base.replace("1450", "1440").replace("1700", "1690"), base+base]:
+            self.pages["2026Q3"] = bad
+            with self.assertRaises(ct.Hold):
+                self.item()
+
+    def test_read_only_recheck_requires_all_bound_xml_receipts(self):
+        asof = str(CUTOFF)
+        record = dict(links=dict(zip(self.periods, RIDS)), id=ct.identity(self.row, self.q),
+                      asof=asof, hold="2025Q2 · 누적 기간·표·합계 확인 불가")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(business.sources, "fetch") as fetch:
+            root = Path(tmp)
+            def check(r):
+                return ct.review_cached(root, self.row, self.q, r, asof)
+            self.assertIs(check(record), record)
+            for period, rid in record["links"].items():
+                path = root / "business" / "interim" / CORP / (rid + ".json.gz")
+                annual.save_cache(path, [rid, CORP, period, 1], rid, self.pages[period], annual.XML)
+            saved = path.read_bytes()
+            result = check(record)
+            self.assertNotIn("hold", result)
+            self.assertEqual(result["items"]["주력품목"], self.item())
+            self.assertIn("hold", record)
+            self.assertEqual(saved, path.read_bytes())
+            for bad in [dict(record, asof="2026-12-10"), dict(record, id="other"),
+                        dict(record, links=dict(record["links"], **{"2026Q3": RIDS[0]}))]:
+                self.assertIs(check(bad), bad)
+            path.write_bytes(b"broken")
+            self.assertIs(check(record), record)
+            fetch.assert_not_called()
+
     def test_rising_ytd_and_declining_single(self):
         a = self.item()
         self.assertEqual(a["earlier"]["growth"], 80)
